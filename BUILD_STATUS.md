@@ -1,26 +1,21 @@
-# Build 1.1.0 — Professional shell and Windows release pipeline
+# MT5 Auto Trader 1.2.0
 
-## Implemented in source
-- Version corrected to 1.1.0 (the previous 1.0.2 package still displayed 1.0.1 in the UI).
-- Refreshed dark terminal styling, spacing, typography and dashboard hierarchy.
-- Dashboard market watch now includes per-symbol last-quote timestamps.
-- Last saved bid/ask/spread and quote trace restore from SQLite and are labelled SAVED, not LIVE.
-- Live feed updates label the quote time using the timestamp delivered by cTrader and display a LIVE feed state.
-- Disconnection status explicitly warns that retained prices are saved/stale.
-- Data remains under `%LOCALAPPDATA%\MT5AutoTrader`, separate from the installed application.
-- GitHub Releases updater checks a JSON manifest, compares semantic versions, downloads an HTTPS installer, verifies SHA-256, and launches the per-user installer.
-- Inno Setup installer definition installs to `%LOCALAPPDATA%\Programs\MT5AutoTrader` and supports closing/restarting the application during update.
-- GitHub Actions workflow builds a Windows onedir executable, packages it into an installer, generates a SHA-256 manifest and publishes release assets.
-- Local Windows build script and executable version resource added.
+## Included in this source release
+- Redesigned native Windows terminal shell with a left navigation rail, top status bar, consistent dark navy/cyan styling and responsive dashboard cards.
+- Overview dashboard with system health, risk snapshot, sampled price-history chart, market watch and explicit position-data availability.
+- Dedicated Markets, cTrader connection, Risk & Settings, Backtesting and Activity pages.
+- cTrader demo OAuth and read-only spot subscriptions retained from 1.1.0.
+- Saved bid/ask/quote history remains visible after restart and is explicitly marked SAVED / LAST KNOWN when no fresh tick has arrived.
+- Weekend stale-feed status is displayed separately from broker connection state.
+- Update configuration points to the public GitHub repository `simsluke1-hash/MT5-Auto-Trader`; release workflow publishes `latest.json` with installer SHA-256.
+- Local data remains under `%LOCALAPPDATA%\MT5AutoTrader`; credentials remain in Windows Credential Manager.
 
-## Not yet complete / external dependency
-- No Windows `.exe` was built in this Linux container. Native Windows binaries must be produced by the included Windows build script or GitHub Actions workflow.
-- One-click updates are implemented but cannot be activated until a GitHub repository is created and `updates/update_config.json` is configured with `OWNER/REPO`, then a tagged release is published.
-- The native chart remains a sampled mid-price line chart, not a candlestick chart. Historical M1/M5/M15 candle retrieval is not implemented.
-- Actual cTrader streaming and GUI rendering must be retested on the target Windows PC.
-- Trading permissions and order execution remain disabled.
+## Deliberate limitations
+- Quotes are sampled spot mid-prices, not native OHLC candles. Historical candle retrieval is not implemented.
+- Account balance, equity, margin and open positions are not shown because the current app scope is accounts-only plus spot quotes; the UI explicitly labels position data unavailable rather than inventing zero positions.
+- No order placement, modification or closing is implemented. Start engine remains disabled.
+- Weekend status is a calendar-based label for this FX/metals watchlist; it does not replace broker-provided instrument trading-session metadata.
 
-## Validation performed in this environment
-- `python -m compileall -q .`: passed.
-- `PYTHONPATH=. pytest -q`: 12 passed.
-- GUI runtime, PyInstaller Windows packaging, Inno Setup installer and live cTrader stream were not executable in this Linux environment and are not claimed as tested.
+## Validation
+- Python source compilation and automated tests must pass in the Windows GitHub Actions workflow.
+- Actual GUI rendering, Windows installer launch, cTrader live ticks and in-app upgrade must be validated on the user's Windows PC.
