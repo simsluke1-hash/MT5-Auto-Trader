@@ -21,7 +21,7 @@ from engine.backtest import run_backtest
 from engine.risk import RiskSettings, adaptive_risk_pct
 
 APP_TITLE = "MT5 Auto Trader"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 WATCHLIST = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")
 
 DARK_STYLE = r"""
@@ -409,8 +409,18 @@ class MainWindow(QMainWindow):
         f.addRow("Watchlist",self.symbols); f.addRow("Research timeframe",self.tf); pl.addLayout(f); l.addWidget(p)
         rp,rpl=self._section("RISK CEILING","Adaptive risk logic can reduce the ceiling but can never increase it.")
         self.risk_slider=QSlider(Qt.Orientation.Horizontal); self.risk_slider.setRange(1,20); self.risk_slider.setValue(5); self.risk_slider.setTickInterval(1); self.risk_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.risk_value=QLabel("0.25% maximum risk per trade"); self.risk_value.setStyleSheet("font-size:17pt;font-weight:700;color:#18b7f2"); self.risk_slider.valueChanged.connect(self.update_risk_display)
-        rpl.addWidget(self.risk_value); rpl.addWidget(self.risk_slider); rpl.addWidget(QLabel("Allowed range: 0.05%–1.00%, in 0.05% increments.")); l.addWidget(rp)
+        self.risk_value=QLabel("0.25% maximum risk per trade"); self.risk_value.setStyleSheet("font-size:17pt;font-weight:700;color:#18b7f2")
+        # These labels must exist before the slider is connected or its saved
+        # value is restored below. Restoring QSettings can emit valueChanged
+        # immediately during window construction.
+        self.risk_preview=QLabel("MAXIMUM RISK  0.25%   •   EXAMPLE SCALED RISK —")
+        self.risk_preview.setObjectName("warning"); self.risk_preview.setWordWrap(True)
+        self.risk_hint=QLabel("Illustrative rules-based scaling only. No live strategy signal or order execution is active.")
+        self.risk_hint.setObjectName("muted"); self.risk_hint.setWordWrap(True)
+        self.risk_slider.valueChanged.connect(self.update_risk_display)
+        rpl.addWidget(self.risk_value); rpl.addWidget(self.risk_slider)
+        rpl.addWidget(self.risk_preview); rpl.addWidget(self.risk_hint)
+        rpl.addWidget(QLabel("Allowed range: 0.05%–1.00%, in 0.05% increments.")); l.addWidget(rp)
         limits,ll=self._section("ACCOUNT PROTECTION LIMITS","Saved for the future execution milestone; not currently enforced against broker orders.")
         lf=QFormLayout(); self.daily_loss=QDoubleSpinBox(); self.daily_loss.setRange(.1,3); self.daily_loss.setSingleStep(.1); self.daily_loss.setValue(1.0); self.daily_loss.setSuffix(" %")
         self.max_positions=QSpinBox(); self.max_positions.setRange(1,3); self.max_positions.setValue(1)

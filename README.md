@@ -1,25 +1,11 @@
-# MT5 Auto Trader 1.3.0
+# MT5 Auto Trader 1.3.1
 
-A native Windows desktop research terminal using cTrader Open API for read-only demo account authentication and spot quote subscriptions.
+This is a read-only cTrader demo market-data terminal. Order placement, modification and closure remain disabled.
 
-## Current capabilities
-- cTrader OAuth authorisation and demo account discovery/authentication.
-- Read-only spot quote subscription for XAUUSD, EURUSD, GBPUSD and USDJPY.
-- Persistent quote history, last-known bid/ask display and quote-age labelling.
-- Quote-stream state distinguishes the first closed-market snapshot from subsequent market-update events.
-- Refreshed dashboard with account/connection cards, system health, market watch and a sampled mid-price trace.
-- Local SQLite activity journal and one-click backup.
-- Risk settings preview and CSV OHLC research backtester.
-- GitHub Releases updater with SHA-256 installer verification.
-
-## Important limitations
-- Order execution is not implemented. No live or demo orders are placed.
-- Current chart is a sampled mid-price line chart, not an OHLC candlestick chart. No synthetic candles, balances, positions or performance statistics are shown.
-- Account balance, equity, margin and positions are not currently retrieved.
-- Strategy and risk settings are not connected to broker execution.
-- Backtests exclude spread, commission, slippage, swaps, latency and partial fills.
+## 1.3.1 startup hotfix
+Fixes a crash during settings-page construction caused by the risk slider invoking `update_risk_display` before its preview labels existed. Adds a Qt startup smoke test so a similar widget-initialisation regression is caught in CI.
 
 ## Build on Windows
-Run `BUILD_WINDOWS.bat` from a Windows machine with Python 3.12 and Inno Setup 6 installed. GitHub Actions can build the installer using `.github/workflows/windows-release.yml`.
+GitHub Actions workflow: `.github/workflows/windows-release.yml`. Run manually with version `1.3.1` to create the Windows installer and release manifest.
 
-User data is stored in `%LOCALAPPDATA%\MT5AutoTrader`. API credentials are stored in Windows Credential Manager.
+Application data is stored separately under `%LOCALAPPDATA%\MT5AutoTrader`; API credentials remain in Windows Credential Manager.
