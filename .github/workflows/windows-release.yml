@@ -60,4 +60,4 @@ jobs:
           name: MT5 Auto Trader 1.1.0
           make_latest: true
           files: |
-            Output/MT5AutoTrader-Setup.exe
+            dist/MT5AutoTrader-Setup.exe
