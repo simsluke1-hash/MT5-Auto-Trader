@@ -1,0 +1,234 @@
+"""cTrader Open API demo OAuth + account-authentication bootstrap.
+
+This module deliberately does not place, amend or close orders. It establishes
+an authenticated DEMO session only; execution is a separate gated milestone.
+"""
+from __future__ import annotations
+import threading
+import urllib.parse
+import urllib.request
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+REDIRECT_URI = "http://127.0.0.1:8765/callback"
+TOKEN_URL = "https://openapi.ctrader.com/apps/token"
+AUTHORIZE_URL = "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
+
+class OAuthCallbackServer:
+    def __init__(self, host="127.0.0.1", port=8765):
+        self.code = None
+        self.error = None
+        owner = self
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                owner.code = (qs.get("code") or [None])[0]
+                owner.error = (qs.get("error_description") or qs.get("error") or [None])[0]
+                body = (b"<html><body><h2>MT5 Auto Trader</h2><p>Authorisation received. You can close this tab and return to the app.</p></body></html>" if owner.code else b"<html><body><h2>Authorisation was not completed.</h2><p>Return to MT5 Auto Trader.</p></body></html>")
+                self.send_response(200 if owner.code else 400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+            def log_message(self, *_):
+                pass
+        self.server = HTTPServer((host, port), Handler)
+        self.server.timeout = 0.5
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+    def _serve(self):
+        while self.code is None and self.error is None:
+            self.server.handle_request()
+    def start(self): self.thread.start()
+    def wait(self, timeout=180):
+        self.thread.join(timeout)
+        self.server.server_close()
+        if self.code is None:
+            raise TimeoutError(self.error or "No cTrader authorisation response received within 3 minutes.")
+        return self.code
+
+
+def build_authorize_url(client_id: str, scope="accounts") -> str:
+    params = {"client_id": client_id, "redirect_uri": REDIRECT_URI, "scope": scope, "product": "web"}
+    return AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
+
+
+def exchange_code(client_id: str, client_secret: str, code: str) -> dict:
+    params = {"grant_type": "authorization_code", "code": code,
+              "redirect_uri": REDIRECT_URI, "client_id": client_id,
+              "client_secret": client_secret}
+    req = urllib.request.Request(TOKEN_URL + "?" + urllib.parse.urlencode(params), headers={"Accept":"application/json"})
+    with urllib.request.urlopen(req, timeout=25) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    if not data.get("accessToken"):
+        raise RuntimeError(data.get("description") or data.get("errorCode") or "cTrader did not return an access token.")
+    return data
+
+
+class DemoApiSession:
+    """Authenticated cTrader DEMO session with read-only live spot subscriptions."""
+    WATCHLIST = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")
+
+    def __init__(self, client_id, client_secret, access_token, status_callback, quote_callback=None):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.access_token = access_token
+        self.status = status_callback
+        self.quote_callback = quote_callback or (lambda quote: None)
+        self._thread = None
+        self.account_id = None
+        self.symbols = {}
+        self.latest = {}
+
+    @staticmethod
+    def _normalise_symbol(name):
+        return "".join(ch for ch in name.upper() if ch.isalnum())
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run_reactor, daemon=True)
+        self._thread.start()
+
+    def _run_reactor(self):
+        try:
+            from ctrader_open_api import Client, Protobuf, TcpProtocol, EndPoints
+            from ctrader_open_api.messages.OpenApiCommonMessages_pb2 import ProtoHeartbeatEvent
+            from ctrader_open_api.messages.OpenApiMessages_pb2 import (
+                ProtoOAApplicationAuthReq, ProtoOAApplicationAuthRes,
+                ProtoOAGetAccountListByAccessTokenReq, ProtoOAGetAccountListByAccessTokenRes,
+                ProtoOAAccountAuthReq, ProtoOAAccountAuthRes, ProtoOAErrorRes,
+                ProtoOASymbolsListReq, ProtoOASymbolsListRes,
+                ProtoOASubscribeSpotsReq, ProtoOASpotEvent,
+            )
+            from twisted.internet import reactor
+
+            client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
+            state = {"account_id": None}
+
+            def on_error(stage):
+                def _report(failure):
+                    try:
+                        detail = failure.getErrorMessage()
+                    except Exception:
+                        detail = str(failure)
+                    self.status(f"CONNECTION ERROR during {stage}: {detail}. Check the Activity log for the stage; no trades have been placed.")
+                    return None
+                return _report
+
+            def send_request(connection, request, stage, timeout=25):
+                # OpenApiPy defaults response Deferreds to only 5 seconds.
+                # OAuth/account discovery can exceed that on a slow connection.
+                deferred = connection.send(request, responseTimeoutInSeconds=timeout)
+                deferred.addErrback(on_error(stage))
+                return deferred
+
+            def send_heartbeat():
+                """Send a one-way heartbeat without creating a response Deferred.
+
+                cTrader heartbeats are events, not request/response calls. The
+                OpenApiPy Client.send() method always creates a Deferred and
+                waits for a correlated response; the proxy does not return one
+                for a heartbeat, so using Client.send() here causes a false
+                Twisted TimeoutError every 5/20 seconds. Send through the
+                connected protocol with no clientMsgId instead.
+                """
+                if not getattr(client, "isConnected", False):
+                    return
+                try:
+                    protocol_deferred = client.whenConnected(failAfterFailures=1)
+                    def _write_heartbeat(protocol):
+                        protocol.send(ProtoHeartbeatEvent(), clientMsgId=None,
+                                      isCanceled=lambda: False)
+                    protocol_deferred.addCallback(_write_heartbeat)
+                    protocol_deferred.addErrback(on_error("heartbeat transport"))
+                except Exception as exc:
+                    self.status(f"HEARTBEAT SEND ERROR: {exc}")
+                finally:
+                    reactor.callLater(10, send_heartbeat)
+
+            def connected(c):
+                self.status("Connected to cTrader DEMO gateway; authorising application…")
+                reactor.callLater(10, send_heartbeat)
+                req = ProtoOAApplicationAuthReq()
+                req.clientId = self.client_id
+                req.clientSecret = self.client_secret
+                self.status("TCP connected; sending application-authentication request…")
+                send_request(c, req, "application authentication")
+
+            def disconnected(c, reason):
+                self.status("DISCONNECTED from cTrader DEMO: " + str(reason))
+
+            def on_message(c, raw):
+                msg = Protobuf.extract(raw)
+                if isinstance(msg, ProtoOAApplicationAuthRes):
+                    self.status("Application authorised; retrieving demo accounts…")
+                    req = ProtoOAGetAccountListByAccessTokenReq()
+                    req.accessToken = self.access_token
+                    send_request(c, req, "demo-account discovery")
+
+                elif isinstance(msg, ProtoOAGetAccountListByAccessTokenRes):
+                    accounts = [a for a in msg.ctidTraderAccount if not a.isLive]
+                    if not accounts:
+                        self.status("No demo accounts returned. Re-authorise and grant access to the demo account.")
+                        return
+                    account = accounts[0]
+                    req = ProtoOAAccountAuthReq()
+                    req.ctidTraderAccountId = account.ctidTraderAccountId
+                    req.accessToken = self.access_token
+                    send_request(c, req, "demo-account authentication")
+                    self.status(f"Demo account found ({account.ctidTraderAccountId}); authenticating…")
+
+                elif isinstance(msg, ProtoOAAccountAuthRes):
+                    self.account_id = int(msg.ctidTraderAccountId)
+                    state["account_id"] = self.account_id
+                    self.status(f"CONNECTED — cTrader DEMO account {self.account_id} authenticated. Loading available symbols…")
+                    req = ProtoOASymbolsListReq()
+                    req.ctidTraderAccountId = self.account_id
+                    send_request(c, req, "symbol-list retrieval")
+
+                elif isinstance(msg, ProtoOASymbolsListRes):
+                    wanted = set(self.WATCHLIST)
+                    found = {}
+                    for symbol in msg.symbol:
+                        key = self._normalise_symbol(symbol.symbolName)
+                        if key in wanted and getattr(symbol, "enabled", True):
+                            found[key] = int(symbol.symbolId)
+                    self.symbols = found
+                    missing = sorted(wanted - set(found))
+                    if not found:
+                        self.status("Account connected, but none of the requested watchlist symbols are available. Check symbol names in this account.")
+                        return
+                    req = ProtoOASubscribeSpotsReq()
+                    req.ctidTraderAccountId = self.account_id
+                    req.symbolId.extend(found.values())
+                    req.subscribeToSpotTimestamp = True
+                    send_request(c, req, "live-price subscription")
+                    msg_text = "Live price subscription accepted for " + ", ".join(found.keys())
+                    if missing:
+                        msg_text += "; unavailable: " + ", ".join(missing)
+                    self.status(msg_text)
+
+                elif isinstance(msg, ProtoOASpotEvent):
+                    symbol_id = int(msg.symbolId)
+                    name = next((n for n, sid in self.symbols.items() if sid == symbol_id), None)
+                    if not name:
+                        return
+                    # cTrader Open API spot values are represented in 1/100000 price units.
+                    quote = self.latest.setdefault(name, {"symbol": name, "bid": None, "ask": None, "timestamp": None})
+                    if msg.HasField("bid"):
+                        quote["bid"] = int(msg.bid) / 100000.0
+                    if msg.HasField("ask"):
+                        quote["ask"] = int(msg.ask) / 100000.0
+                    if msg.HasField("timestamp"):
+                        quote["timestamp"] = int(msg.timestamp)
+                    self.quote_callback(dict(quote))
+
+                elif isinstance(msg, ProtoOAErrorRes):
+                    self.status(f"cTrader API error {getattr(msg, 'errorCode', '')}: {getattr(msg, 'description', '')}")
+
+            client.setConnectedCallback(connected)
+            client.setDisconnectedCallback(disconnected)
+            client.setMessageReceivedCallback(on_message)
+            client.startService()
+            if not reactor.running:
+                reactor.run(installSignalHandlers=False)
+        except Exception as exc:
+            self.status("ERROR starting cTrader API session: " + str(exc))
