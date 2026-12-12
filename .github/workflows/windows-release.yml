@@ -1,0 +1,63 @@
+name: Build MT5 Auto Trader
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller==6.16.0
+
+      - name: Run tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Build application
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir --name MT5AutoTrader `
+            --collect-all ctrader_open_api `
+            --collect-all twisted `
+            --collect-all keyring `
+            --collect-all PySide6 `
+            --add-data "updates;updates" `
+            --hidden-import keyring.backends.Windows `
+            --hidden-import google.protobuf `
+            --version-file version_info.txt `
+            run.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer
+        shell: cmd
+        run: '"C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0
+          name: MT5 Auto Trader 1.1.0
+          make_latest: true
+          files: |
+            Output/MT5AutoTrader-Setup.exe
