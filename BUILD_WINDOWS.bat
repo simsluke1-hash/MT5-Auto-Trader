@@ -13,7 +13,7 @@ if errorlevel 1 goto failed
 py -3.12 -m PyInstaller --noconfirm --clean --windowed --onedir --name MT5AutoTrader --collect-all ctrader_open_api --collect-all dukascopy_downloader --collect-all pyarrow --collect-all tqdm --collect-all twisted --collect-all keyring --collect-all PySide6 --add-data "updates;updates" --add-data "assets;assets" --icon "assets\mt5auto.ico" --paths . --hidden-import app --hidden-import app.main --hidden-import app.demo_execution_worker --hidden-import connectors.ctrader --hidden-import engine.demo_execution --hidden-import data.store --hidden-import keyring.backends.Windows --hidden-import google.protobuf --version-file version_info.txt run.py
 if errorlevel 1 goto failed
 if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" (
-  "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.6.0 installer.iss
+  "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.6.1 installer.iss
   if errorlevel 1 goto failed
   echo Installer created in dist\MT5AutoTrader-Setup.exe
 ) else (

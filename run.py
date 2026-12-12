@@ -5,7 +5,17 @@ from pathlib import Path
 
 
 def _configure_project_path() -> None:
-    """Find the bundled/source project root before importing the app package."""
+    """Add the source root when running from Python; trust PyInstaller when frozen.
+
+    In PyInstaller onedir builds, Python packages are commonly stored in the
+    embedded PYZ archive under ``_internal`` rather than as physical
+    ``app/__init__.py`` files. Requiring that file to exist on disk breaks the
+    installed executable even though the package is correctly bundled.
+    PyInstaller's import machinery already configures the module search path.
+    """
+    if getattr(sys, "frozen", False):
+        return
+
     candidates = []
     frozen_root = getattr(sys, "_MEIPASS", None)
     if frozen_root:

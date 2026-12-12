@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 APP_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "MT5AutoTrader"
 CONFIG_PATH = APP_DATA_DIR / "update_config.json"
 BUNDLED_CONFIG_PATH = Path(__file__).resolve().parents[1] / "updates" / "update_config.json"
-USER_AGENT = "MT5-Auto-Trader-Updater/1.6.0"
+USER_AGENT = "MT5-Auto-Trader-Updater/1.6.1"
 MAX_INSTALLER_BYTES = 250 * 1024 * 1024
 
 
