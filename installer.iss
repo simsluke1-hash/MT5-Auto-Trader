@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #define MyAppName "MT5 Auto Trader"
 #define MyAppPublisher "MT5 Auto Trader"
@@ -23,6 +23,7 @@ CloseApplications=yes
 RestartApplications=yes
 CloseApplicationsFilter=MT5AutoTrader.exe
 UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile=assets\mt5auto.ico
 ArchitecturesInstallIn64BitMode=x64
 
 [Files]
@@ -33,7 +34,7 @@ Name: "{autoprograms}\MT5 Auto Trader"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\MT5 Auto Trader"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: checkedonce
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch MT5 Auto Trader"; Flags: nowait postinstall skipifsilent

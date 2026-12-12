@@ -21,3 +21,21 @@ def test_update_configuration_targets_users_repository():
     config = json.loads((Path(__file__).parents[1] / "updates" / "update_config.json").read_text())
     assert config["github_repo"] == "simsluke1-hash/MT5-Auto-Trader"
     assert config["manifest_url"].endswith("/releases/latest/download/latest.json")
+
+def test_weekend_closure_is_not_mislabelled_live_after_initial_snapshot():
+    saturday = datetime(2026, 12, 12, 9, 20, tzinfo=timezone.utc)
+    label = market_feed_label(False, True, saturday, connected=True)
+    assert label == "MARKET CLOSED • LAST SESSION PRICES"
+    assert "LIVE" not in label
+
+
+def test_connected_weekday_snapshot_waits_for_a_subsequent_update():
+    tuesday = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+    label = market_feed_label(False, True, tuesday, connected=True)
+    assert label == "CONNECTED • AWAITING NEXT PRICE UPDATE"
+
+
+def test_disconnected_saved_prices_are_not_called_live():
+    tuesday = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+    label = market_feed_label(False, True, tuesday, connected=False)
+    assert label == "DISCONNECTED • LAST KNOWN PRICES"

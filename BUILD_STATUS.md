@@ -1,21 +1,25 @@
-# MT5 Auto Trader 1.2.0
+# MT5 Auto Trader 1.3.0 — build status
 
-## Included in this source release
-- Redesigned native Windows terminal shell with a left navigation rail, top status bar, consistent dark navy/cyan styling and responsive dashboard cards.
-- Overview dashboard with system health, risk snapshot, sampled price-history chart, market watch and explicit position-data availability.
-- Dedicated Markets, cTrader connection, Risk & Settings, Backtesting and Activity pages.
-- cTrader demo OAuth and read-only spot subscriptions retained from 1.1.0.
-- Saved bid/ask/quote history remains visible after restart and is explicitly marked SAVED / LAST KNOWN when no fresh tick has arrived.
-- Weekend stale-feed status is displayed separately from broker connection state.
-- Update configuration points to the public GitHub repository `simsluke1-hash/MT5-Auto-Trader`; release workflow publishes `latest.json` with installer SHA-256.
-- Local data remains under `%LOCALAPPDATA%\MT5AutoTrader`; credentials remain in Windows Credential Manager.
+## Changes in this source update
+- Dashboard layout refined toward the agreed dark navy / electric-blue trading-terminal design.
+- Label backgrounds made transparent to remove dark rectangular text strips.
+- Market chart styling, axes, spacing and quote-history range control improved.
+- Market watch includes bid, ask, spread, mid, quote age and source classification.
+- Account, open-position and performance areas explicitly state when data is not retrieved rather than fabricating metrics.
+- cTrader's first spot event per symbol is classified as an initial snapshot; only subsequent events are labelled market updates.
+- Weekend closure label retains the latest session prices without claiming live ticks.
+- Version and GitHub Actions manual-build default advanced to 1.3.0.
+- Added a custom application / installer icon.
+- In-app update installer now uses a SHA-256-verified streamed download and an out-of-process relaunch helper for subsequent updates.
 
-## Deliberate limitations
-- Quotes are sampled spot mid-prices, not native OHLC candles. Historical candle retrieval is not implemented.
-- Account balance, equity, margin and open positions are not shown because the current app scope is accounts-only plus spot quotes; the UI explicitly labels position data unavailable rather than inventing zero positions.
-- No order placement, modification or closing is implemented. Start engine remains disabled.
-- Weekend status is a calendar-based label for this FX/metals watchlist; it does not replace broker-provided instrument trading-session metadata.
+## Verification completed in this environment
+- Python syntax compilation: passed.
+- Automated unit tests: 20 passed.
+- PySide6 GUI rendering: not run in this Linux environment (PySide6/Qt is not installed here).
+- Windows executable / installer: must be built by the repository's GitHub Actions Windows runner.
+- Live cTrader weekend feed: not available for external verification here.
 
-## Validation
-- Python source compilation and automated tests must pass in the Windows GitHub Actions workflow.
-- Actual GUI rendering, Windows installer launch, cTrader live ticks and in-app upgrade must be validated on the user's Windows PC.
+## Functional boundary
+- This remains a read-only cTrader demo market-data terminal.
+- Order submission, modification, closing, account balance/equity, positions and broker performance history are not implemented in this release.
+- The chart displays stored sampled mid-prices; it is not OHLC candlestick data.

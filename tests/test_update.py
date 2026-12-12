@@ -11,9 +11,13 @@ def test_version_comparison():
 
 def test_download_rejects_bad_hash(tmp_path):
     class FakeResponse:
+        def __init__(self): self.sent = False
         def __enter__(self): return self
         def __exit__(self, *args): pass
-        def read(self, *args): return b"not an installer"
+        def read(self, *args):
+            if self.sent: return b""
+            self.sent = True
+            return b"not an installer"
     result = {"installer_url": "https://example.com/setup.exe", "sha256": "0" * 64}
     with patch.object(update, "urlopen", return_value=FakeResponse()):
         try:

@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 
+
 def quote_age_label(stamp: str | None, now: datetime | None = None) -> str:
     if not stamp:
         return "No quote"
@@ -13,10 +14,22 @@ def quote_age_label(stamp: str | None, now: datetime | None = None) -> str:
     if seconds < 86400: return f"{seconds // 3600}h"
     return f"{seconds // 86400}d"
 
-def market_feed_label(has_fresh_tick: bool, has_saved_quote: bool, now: datetime | None = None) -> str:
-    if has_fresh_tick: return "LIVE • RECEIVING QUOTES"
-    if not has_saved_quote: return "WAITING FOR MARKET DATA"
+
+def is_weekend_closure(now: datetime | None = None) -> bool:
+    """Typical FX/metal weekend closure estimate; broker holidays can differ."""
     now = now or datetime.now(timezone.utc)
-    if now.weekday() == 5 or (now.weekday() == 6 and now.hour < 22):
-        return "MARKET CLOSED / WEEKEND • LAST KNOWN PRICES"
-    return "NO RECENT TICKS • LAST KNOWN PRICES"
+    weekday, hour = now.weekday(), now.hour
+    return weekday == 5 or (weekday == 6 and hour < 22) or (weekday == 4 and hour >= 22)
+
+
+def market_feed_label(has_live_tick: bool, has_saved_quote: bool,
+                      now: datetime | None = None, connected: bool = False) -> str:
+    if has_live_tick:
+        return "LIVE • RECEIVING PRICE UPDATES"
+    if is_weekend_closure(now) and has_saved_quote:
+        return "MARKET CLOSED • LAST SESSION PRICES"
+    if connected and has_saved_quote:
+        return "CONNECTED • AWAITING NEXT PRICE UPDATE"
+    if has_saved_quote:
+        return "DISCONNECTED • LAST KNOWN PRICES"
+    return "WAITING FOR MARKET DATA"

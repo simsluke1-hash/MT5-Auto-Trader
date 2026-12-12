@@ -78,6 +78,7 @@ class DemoApiSession:
         self.account_id = None
         self.symbols = {}
         self.latest = {}
+        self._seen_spot_symbols = set()
 
     @staticmethod
     def _normalise_symbol(name):
@@ -201,7 +202,7 @@ class DemoApiSession:
                     req.symbolId.extend(found.values())
                     req.subscribeToSpotTimestamp = True
                     send_request(c, req, "live-price subscription")
-                    msg_text = "Live price subscription accepted for " + ", ".join(found.keys())
+                    msg_text = "Spot subscription queued for " + ", ".join(found.keys()) + "; waiting for initial snapshots"
                     if missing:
                         msg_text += "; unavailable: " + ", ".join(missing)
                     self.status(msg_text)
@@ -213,12 +214,18 @@ class DemoApiSession:
                         return
                     # cTrader Open API spot values are represented in 1/100000 price units.
                     quote = self.latest.setdefault(name, {"symbol": name, "bid": None, "ask": None, "timestamp": None})
+                    # cTrader explicitly sends one initial snapshot after subscription,
+                    # including closing prices while the market is closed. Only subsequent
+                    # events are classified as post-snapshot market updates.
+                    initial_snapshot = name not in self._seen_spot_symbols
+                    self._seen_spot_symbols.add(name)
                     if msg.HasField("bid"):
                         quote["bid"] = int(msg.bid) / 100000.0
                     if msg.HasField("ask"):
                         quote["ask"] = int(msg.ask) / 100000.0
                     if msg.HasField("timestamp"):
                         quote["timestamp"] = int(msg.timestamp)
+                    quote["event_kind"] = "initial_snapshot" if initial_snapshot else "market_update"
                     self.quote_callback(dict(quote))
 
                 elif isinstance(msg, ProtoOAErrorRes):

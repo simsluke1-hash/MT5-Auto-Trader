@@ -1,9 +1,9 @@
 from __future__ import annotations
-import sys, threading, json, zipfile, shutil, time
+import sys, threading, json, zipfile, shutil, time, re
 from datetime import datetime, timezone
 from pathlib import Path
 import keyring
-from PySide6.QtCore import Qt, QTimer, QObject, Signal, QThread, QUrl, QSettings
+from PySide6.QtCore import Qt, QTimer, QObject, Signal, QThread, QUrl, QSettings, QMargins
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QFrame, QFileDialog, QMessageBox, QDoubleSpinBox, QSpinBox,
@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
     QSizePolicy, QSpacerItem
 )
-from PySide6.QtGui import QDesktopServices, QPainter
+from PySide6.QtGui import QDesktopServices, QPainter, QColor, QPen, QFont, QBrush, QPixmap, QIcon
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
 from connectors.ctrader import OAuthCallbackServer, build_authorize_url, exchange_code, DemoApiSession
 from data.store import Store, APP_DATA_DIR
@@ -21,32 +21,34 @@ from engine.backtest import run_backtest
 from engine.risk import RiskSettings, adaptive_risk_pct
 
 APP_TITLE = "MT5 Auto Trader"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 WATCHLIST = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")
 
 DARK_STYLE = r"""
 QMainWindow, QWidget { background:#080f1b; color:#e7eef8; font-family:'Segoe UI'; font-size:10pt; }
+QLabel { background:transparent; border:0; }
 QFrame#sidebar { background:#091421; border-right:1px solid #1c3047; }
-QFrame#topbar { background:#0b1726; border:1px solid #1b3048; border-radius:12px; }
-QFrame#panel, QFrame#metric { background:#101e30; border:1px solid #20364f; border-radius:12px; }
+QFrame#topbar { background:#0b1726; border:1px solid #1b3048; border-radius:13px; }
+QFrame#panel, QFrame#metric { background:#101e30; border:1px solid #20364f; border-radius:13px; }
 QFrame#metric:hover, QFrame#panel:hover { border-color:#2a5276; }
+QFrame#subpanel { background:#0c1928; border:1px solid #1b3047; border-radius:10px; }
 QLabel#muted { color:#8fa4bd; }
-QLabel#eyebrow { color:#8da4bd; font-size:9pt; font-weight:700; letter-spacing:1px; }
-QLabel#pageTitle { color:#f4f8ff; font-size:23pt; font-weight:750; }
-QLabel#metricValue { color:#f5f8fd; font-size:19pt; font-weight:700; }
-QLabel#metricCaption { color:#8fa4bd; font-size:9pt; font-weight:700; letter-spacing:1px; }
-QLabel#sectionTitle { color:#e7f0fc; font-size:11pt; font-weight:700; }
-QLabel#accent { color:#19b8f5; font-weight:700; }
-QLabel#positive { color:#35d49a; font-weight:700; }
-QLabel#warning { color:#f1bd68; font-weight:700; }
-QLabel#negative { color:#ff6875; font-weight:700; }
-QPushButton { background:#14283e; border:1px solid #2b4662; border-radius:8px; padding:9px 14px; color:#eaf3ff; font-weight:600; }
+QLabel#eyebrow, QLabel#metricCaption { color:#8da4bd; font-size:8pt; font-weight:800; letter-spacing:1px; }
+QLabel#pageTitle { color:#f4f8ff; font-size:22pt; font-weight:750; }
+QLabel#metricValue { color:#f5f8fd; font-size:18pt; font-weight:750; }
+QLabel#sectionTitle { color:#e7f0fc; font-size:11pt; font-weight:750; }
+QLabel#accent { color:#19b8f5; font-weight:750; }
+QLabel#positive { color:#35d49a; font-weight:750; }
+QLabel#warning { color:#f1bd68; font-weight:750; }
+QLabel#negative { color:#ff6875; font-weight:750; }
+QLabel#statusText { color:#d9e7f7; font-size:12pt; font-weight:700; }
+QPushButton { background:#14283e; border:1px solid #2b4662; border-radius:8px; padding:9px 13px; color:#eaf3ff; font-weight:650; }
 QPushButton:hover { background:#1b3653; border-color:#2d91c5; }
 QPushButton:disabled { color:#667b91; background:#101c2a; border-color:#1d2d40; }
 QPushButton#primary { background:#087db5; border:1px solid #139bd9; color:white; }
 QPushButton#primary:hover { background:#0a91d0; }
 QPushButton#danger { background:#632b39; border:1px solid #a84657; color:#fff; }
-QPushButton#nav { text-align:left; padding:12px 14px; background:transparent; border:1px solid transparent; color:#9db0c6; }
+QPushButton#nav { text-align:left; padding:12px 13px; background:transparent; border:1px solid transparent; color:#9db0c6; }
 QPushButton#nav:hover { background:#11253a; color:#f3f8ff; }
 QPushButton#nav[active="true"] { background:#10365a; border:1px solid #155b8d; color:#ffffff; }
 QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox { background:#0b1726; border:1px solid #29425e; border-radius:7px; padding:8px 10px; color:#edf5ff; selection-background-color:#087db5; }
@@ -54,9 +56,13 @@ QComboBox QAbstractItemView { background:#102033; color:#edf5ff; selection-backg
 QSlider::groove:horizontal { height:7px; background:#243a51; border-radius:3px; }
 QSlider::handle:horizontal { background:#18b7f2; width:17px; margin:-5px 0; border-radius:8px; }
 QPlainTextEdit { background:#091522; border:1px solid #20364f; border-radius:8px; padding:9px; color:#c8d7e8; }
-QTableWidget { background:#0c1928; alternate-background-color:#102033; gridline-color:#1d3148; border:1px solid #20364f; border-radius:8px; selection-background-color:#164d73; }
-QHeaderView::section { background:#14263a; color:#92a9c3; padding:10px; border:0; font-size:9pt; font-weight:700; }
+QTableWidget { background:#0c1928; alternate-background-color:#102033; gridline-color:#1d3148; border:1px solid #20364f; border-radius:9px; selection-background-color:#164d73; outline:0; }
+QTableWidget::item { padding:8px 7px; border-bottom:1px solid #172a40; }
+QHeaderView::section { background:#14263a; color:#92a9c3; padding:11px 9px; border:0; font-size:8pt; font-weight:800; letter-spacing:.6px; }
 QScrollArea { border:0; background:transparent; }
+QScrollBar:vertical { background:#0a1624; width:10px; margin:2px; }
+QScrollBar::handle:vertical { background:#29435e; min-height:30px; border-radius:4px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
 """
 
 class BrokerConnectWorker(QObject):
@@ -80,6 +86,12 @@ class BrokerConnectWorker(QObject):
         except Exception as exc: self.status.emit("CONNECTION FAILED: " + str(exc))
         self.finished.emit()
 
+def resource_path(relative: str) -> Path:
+    """Resolve bundled assets in source and PyInstaller builds."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    return base / relative
+
+
 class MetricCard(QFrame):
     def __init__(self, caption, value="—", hint=""):
         super().__init__(); self.setObjectName("metric")
@@ -95,11 +107,14 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_TITLE} — Trading Terminal")
+        icon_path=resource_path("assets/mt5auto.ico")
+        if icon_path.exists(): self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(1540, 960); self.setMinimumSize(1180, 760)
         self.store=Store(); self.settings=QSettings("MT5AutoTrader","MT5AutoTrader")
         self.broker_worker=None; self.broker_thread=None; self.ctrader_session=None
         self.price_points={sym:[] for sym in WATCHLIST}; self.price_baseline={}; self.session_baseline={}
-        self.last_quote_persist={}; self.last_quote_log={}; self.last_quote_received={}; self.latest_quote_stamp={}
+        self.last_quote_persist={}; self.last_quote_log={}; self.last_quote_received={}; self.last_market_update_received={}; self.latest_quote_stamp={}
+        self.quote_meta={}; self.account_id=None
         self.chart_symbol="XAUUSD"; self.connected=False; self.account_id=None; self.nav_buttons=[]
         self.setStyleSheet(DARK_STYLE)
         self._build_shell()
@@ -115,38 +130,51 @@ class MainWindow(QMainWindow):
 
     def _build_shell(self):
         root=QWidget(); self.setCentralWidget(root); row=QHBoxLayout(root); row.setContentsMargins(0,0,0,0); row.setSpacing(0)
-        self.sidebar=self.panel("sidebar"); self.sidebar.setFixedWidth(205)
-        sl=QVBoxLayout(self.sidebar); sl.setContentsMargins(13,18,13,18); sl.setSpacing(8)
-        brand=QHBoxLayout(); mark=QLabel("↗"); mark.setObjectName("accent"); mark.setStyleSheet("font-size:28pt;font-weight:800")
-        brandname=QLabel("MT5\nAUTO TRADER"); brandname.setStyleSheet("font-size:12pt;font-weight:800;letter-spacing:1px")
-        brand.addWidget(mark); brand.addWidget(brandname); brand.addStretch(); sl.addLayout(brand)
-        ver=QLabel(f"PROFESSIONAL TERMINAL  •  v{APP_VERSION}"); ver.setObjectName("muted"); ver.setStyleSheet("font-size:8pt;letter-spacing:.5px"); sl.addWidget(ver)
-        sl.addSpacing(18)
+        self.sidebar=self.panel("sidebar"); self.sidebar.setFixedWidth(218)
+        sl=QVBoxLayout(self.sidebar); sl.setContentsMargins(14,20,14,16); sl.setSpacing(8)
+        brand=QHBoxLayout(); logo=QLabel(); logo_path=resource_path("assets/mt5auto.png")
+        if logo_path.exists(): logo.setPixmap(QPixmap(str(logo_path)).scaled(43,43,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+        else: logo.setText("↗"); logo.setObjectName("accent"); logo.setStyleSheet("font-size:31pt;font-weight:900")
+        brandname=QLabel("MT5\nAUTO TRADER"); brandname.setStyleSheet("font-size:12pt;font-weight:850;letter-spacing:1px;color:#f3f8ff")
+        brand.addWidget(logo); brand.addWidget(brandname); brand.addStretch(); sl.addLayout(brand)
+        ver=QLabel(f"PROFESSIONAL TERMINAL  •  v{APP_VERSION}"); ver.setObjectName("muted"); ver.setStyleSheet("font-size:8pt;letter-spacing:.6px"); sl.addWidget(ver)
+        sl.addSpacing(20)
         self.stack=QStackedWidget()
-        nav_items=[("▦","Dashboard"),("⌁","Markets"),("⇄","cTrader connection"),("◈","Risk & settings"),("▤","Backtesting"),("◷","Activity log")]
+        nav_items=[("⌂","Dashboard"),("⌁","Markets"),("⇄","cTrader connection"),("◈","Risk & settings"),("▤","Backtesting"),("◷","Activity log")]
         for idx,(icon,label) in enumerate(nav_items):
-            b=QPushButton(f"{icon}    {label}"); b.setObjectName("nav"); b.setProperty("active",idx==0); b.clicked.connect(lambda checked=False,i=idx:self.navigate(i))
+            b=QPushButton(f"{icon}    {label}"); b.setObjectName("nav"); b.setMinimumHeight(43); b.setProperty("active",idx==0); b.clicked.connect(lambda checked=False,i=idx:self.navigate(i))
             self.nav_buttons.append(b); sl.addWidget(b)
         sl.addStretch()
-        storage=QLabel("LOCAL DATA\nJournal & quotes stored on this PC"); storage.setObjectName("muted"); storage.setWordWrap(True); storage.setStyleSheet("padding:10px;background:#0d1c2b;border:1px solid #20364f;border-radius:8px")
-        sl.addWidget(storage)
-        row.addWidget(self.sidebar)
-        content=QWidget(); cl=QVBoxLayout(content); cl.setContentsMargins(22,18,22,18); cl.setSpacing(15)
-        top=self.panel("topbar"); th=QHBoxLayout(top); th.setContentsMargins(18,13,18,13)
-        titles=QVBoxLayout(); self.page_title=QLabel("Overview"); self.page_title.setObjectName("pageTitle"); self.page_subtitle=QLabel("Your markets, connection health and risk controls at a glance."); self.page_subtitle.setObjectName("muted")
+        storage=self.panel("subpanel"); storage_l=QVBoxLayout(storage); storage_l.setContentsMargins(12,10,12,10); storage_l.setSpacing(3)
+        storage_title=QLabel("LOCAL DATA"); storage_title.setObjectName("eyebrow")
+        storage_text=QLabel("Journal, quotes and backups\nstored on this PC"); storage_text.setObjectName("muted"); storage_text.setWordWrap(True)
+        storage_l.addWidget(storage_title); storage_l.addWidget(storage_text); sl.addWidget(storage)
+        foot=QLabel("DEMO FIRST  •  EXECUTION LOCKED"); foot.setObjectName("muted"); foot.setStyleSheet("font-size:8pt;letter-spacing:.5px;padding:8px 2px")
+        sl.addWidget(foot); row.addWidget(self.sidebar)
+
+        content=QWidget(); cl=QVBoxLayout(content); cl.setContentsMargins(21,17,21,15); cl.setSpacing(13)
+        top=self.panel("topbar"); th=QHBoxLayout(top); th.setContentsMargins(19,13,19,13); th.setSpacing(9)
+        titles=QVBoxLayout(); titles.setSpacing(2); self.page_title=QLabel("Dashboard"); self.page_title.setObjectName("pageTitle")
+        self.page_subtitle=QLabel("Market overview, connection health and risk controls."); self.page_subtitle.setObjectName("muted")
         titles.addWidget(self.page_title); titles.addWidget(self.page_subtitle); th.addLayout(titles); th.addStretch()
         self.connection_badge=QLabel("●  NOT CONNECTED"); self.connection_badge.setObjectName("warning"); self.connection_badge.setStyleSheet("padding:9px 12px;border:1px solid #6d5732;border-radius:8px;background:#241e17")
         th.addWidget(self.connection_badge)
         self.update_btn=QPushButton("Check updates"); self.update_btn.clicked.connect(self.check_updates); th.addWidget(self.update_btn)
         self.data_btn=QPushButton("Data folder"); self.data_btn.clicked.connect(self.open_data_folder); th.addWidget(self.data_btn)
         self.backup_btn=QPushButton("Back up"); self.backup_btn.clicked.connect(self.backup_data); th.addWidget(self.backup_btn)
-        cl.addWidget(top); cl.addWidget(self.stack,1); row.addWidget(content,1)
+        cl.addWidget(top); cl.addWidget(self.stack,1)
+        self.footer=self.panel("topbar"); fl=QHBoxLayout(self.footer); fl.setContentsMargins(14,8,14,8); fl.setSpacing(10)
+        self.footer_dot=QLabel("●"); self.footer_dot.setObjectName("warning")
+        self.footer_status=QLabel("Waiting for cTrader demo connection"); self.footer_status.setObjectName("muted")
+        self.footer_mode=QLabel("READ ONLY"); self.footer_mode.setObjectName("warning")
+        fl.addWidget(self.footer_dot); fl.addWidget(self.footer_status); fl.addStretch(); fl.addWidget(self.footer_mode)
+        cl.addWidget(self.footer); row.addWidget(content,1)
 
     def navigate(self,index):
         self.stack.setCurrentIndex(index)
         for i,b in enumerate(self.nav_buttons):
             b.setProperty("active",i==index); b.style().unpolish(b); b.style().polish(b)
-        titles=[("Overview","Your markets, connection health and risk controls at a glance."),("Markets","Quote monitor and saved price history for your watchlist."),("Broker connection","Secure read-only connection to your cTrader demo account."),("Risk & settings","Configure your risk ceiling and research settings."),("Backtesting","Run research backtests on imported historical OHLC data."),("Activity log","Application events, broker messages and diagnostics.")]
+        titles=[("Dashboard","Account access, market quotes, data freshness and risk controls."),("Markets","Time-stamped quote monitor and saved price history."),("Broker connection","Secure read-only connection to your cTrader demo account."),("Risk & settings","Configure your risk ceiling and research settings."),("Backtesting","Run research backtests on imported historical OHLC data."),("Activity log","Application events, broker messages and diagnostics.")]
         self.page_title.setText(titles[index][0]); self.page_subtitle.setText(titles[index][1])
 
     def _build_pages(self):
@@ -168,68 +196,89 @@ class MainWindow(QMainWindow):
 
     def dashboard_tab(self):
         w=QWidget(); l=QVBoxLayout(w); l.setContentsMargins(2,2,8,12); l.setSpacing(13)
-        metrics=QGridLayout(); metrics.setSpacing(11)
-        self.metric_connection=MetricCard("Broker connection","Not connected","cTrader demo")
-        self.metric_watch=MetricCard("Markets monitored","4","XAUUSD · EURUSD · GBPUSD · USDJPY")
-        self.metric_quotes=MetricCard("Last market update","—","UTC timestamp of latest received quote")
-        self.metric_mode=MetricCard("Trading mode","READ ONLY","Orders are disabled in this release")
-        for i,m in enumerate((self.metric_connection,self.metric_watch,self.metric_quotes,self.metric_mode)): metrics.addWidget(m,0,i)
+        metrics=QGridLayout(); metrics.setHorizontalSpacing(11); metrics.setVerticalSpacing(11)
+        self.metric_connection=MetricCard("Broker / account","DEMO OFFLINE","cTrader demo authentication")
+        self.metric_watch=MetricCard("Markets monitored","04","XAUUSD · EURUSD · GBPUSD · USDJPY")
+        self.metric_quotes=MetricCard("Last quote","—","Last price timestamp, not receipt time")
+        self.metric_mode=MetricCard("Execution mode","READ ONLY","No orders can be submitted in this release")
+        for i,m in enumerate((self.metric_connection,self.metric_watch,self.metric_quotes,self.metric_mode)):
+            m.setMinimumHeight(105); metrics.addWidget(m,0,i)
+        for i in range(4): metrics.setColumnStretch(i,1)
         l.addLayout(metrics)
-        top=QHBoxLayout(); top.setSpacing(13)
-        status,st=self._section("SYSTEM HEALTH","Connection and feed state are shown separately. Saved prices are never labelled live.")
-        self.engine_status=QLabel("Waiting for cTrader demo connection"); self.engine_status.setStyleSheet("font-size:15pt;font-weight:700")
-        self.feed_status=QLabel("No live feed yet. Last saved quotes will appear with their original timestamps."); self.feed_status.setObjectName("muted"); self.feed_status.setWordWrap(True)
-        st.addWidget(self.engine_status); st.addWidget(self.feed_status)
-        self.market_state=QLabel("WAITING FOR FEED"); self.market_state.setObjectName("warning"); st.addWidget(self.market_state)
-        self.start_btn=QPushButton("DEMO ENGINE — NOT AVAILABLE"); self.start_btn.setEnabled(False); self.start_btn.setToolTip("Order execution is not implemented or enabled in this release.")
-        st.addWidget(self.start_btn); top.addWidget(status,2)
-        risk,rl=self._section("RISK SNAPSHOT","Your chosen risk slider is a hard maximum. Adaptive risk may only reduce it.")
-        self.risk_preview=QLabel("MAXIMUM RISK  0.25%   •   EFFECTIVE RISK  NOT ACTIVE"); self.risk_preview.setStyleSheet("font-size:13pt;font-weight:700;color:#f1bd68"); rl.addWidget(self.risk_preview)
-        self.risk_hint=QLabel("No strategy signal is running. Risk settings are not connected to order execution."); self.risk_hint.setObjectName("muted"); self.risk_hint.setWordWrap(True); rl.addWidget(self.risk_hint)
-        risk.setMinimumWidth(300); top.addWidget(risk,1); l.addLayout(top)
-        chart,cl=self._section("PRICE HISTORY","Sampled cTrader mid-price quotes. This is not an OHLC candlestick chart.")
-        head=QHBoxLayout(); head.addStretch(); head.addWidget(QLabel("SYMBOL")); self.chart_selector=QComboBox(); self.chart_selector.addItems(WATCHLIST); self.chart_selector.currentTextChanged.connect(self.change_chart_symbol); head.addWidget(self.chart_selector)
-        self.pips_label=QLabel("MOVE ACROSS SAVED SAMPLES  —"); self.pips_label.setObjectName("accent"); head.addWidget(self.pips_label); cl.addLayout(head)
-        self.price_series=QLineSeries(); self.price_series.setName("Mid price"); self.price_chart=QChart(); self.price_chart.addSeries(self.price_series); self.price_chart.legend().hide(); self.price_chart.setBackgroundBrush(Qt.GlobalColor.transparent); self.price_chart.setTitle("Waiting for saved or live quotes")
-        self.axis_x=QValueAxis(); self.axis_x.setTitleText("Quote samples"); self.axis_x.setLabelFormat("%d")
-        self.axis_y=QValueAxis(); self.axis_y.setTitleText("Mid price"); self.axis_y.setLabelFormat("%.5f")
+
+        main_row=QHBoxLayout(); main_row.setSpacing(13)
+        chart,cl=self._section("MARKET PRICE CHART","Sampled bid/ask mid-price history from cTrader. This is a quote trace, not an OHLC candlestick chart.")
+        chart_head=QHBoxLayout(); chart_head.addWidget(QLabel("INSTRUMENT"))
+        self.chart_selector=QComboBox(); self.chart_selector.addItems(WATCHLIST); self.chart_selector.currentTextChanged.connect(self.change_chart_symbol); chart_head.addWidget(self.chart_selector)
+        chart_head.addSpacing(8); chart_head.addWidget(QLabel("RANGE"))
+        self.chart_range=QComboBox(); self.chart_range.addItems(["Last 100 samples","Last 300 samples","All saved samples"]); self.chart_range.setCurrentIndex(1); self.chart_range.currentIndexChanged.connect(self.refresh_price_chart); chart_head.addWidget(self.chart_range)
+        chart_head.addStretch(); self.pips_label=QLabel("CHANGE ACROSS SAMPLES  —"); self.pips_label.setObjectName("accent"); chart_head.addWidget(self.pips_label); cl.addLayout(chart_head)
+        self.chart_status=QLabel("Awaiting saved or current market quotes"); self.chart_status.setObjectName("muted"); cl.addWidget(self.chart_status)
+        self.price_series=QLineSeries(); self.price_series.setName("Mid price"); self.price_series.setPen(QPen(QColor("#16b8f2"),2.7))
+        self.price_chart=QChart(); self.price_chart.addSeries(self.price_series); self.price_chart.legend().hide()
+        self.price_chart.setBackgroundBrush(QBrush(QColor("#0b1726"))); self.price_chart.setPlotAreaBackgroundBrush(QBrush(QColor("#0b1726"))); self.price_chart.setPlotAreaBackgroundVisible(True); self.price_chart.setBackgroundRoundness(9); self.price_chart.setMargins(QMargins(10,8,12,8)); self.price_chart.setAnimationOptions(QChart.AnimationOption.NoAnimation); self.price_chart.setTitleBrush(QBrush(QColor("#dce9f8"))); self.price_chart.setTitleFont(QFont("Segoe UI",10,QFont.Weight.DemiBold))
+        self.axis_x=QValueAxis(); self.axis_x.setTitleText("Saved quote samples"); self.axis_x.setLabelFormat("%d"); self.axis_x.setLabelsColor(QColor("#8fa4bd")); self.axis_x.setGridLineColor(QColor("#20364f")); self.axis_x.setLinePenColor(QColor("#344b63"))
+        self.axis_y=QValueAxis(); self.axis_y.setTitleText("Mid price"); self.axis_y.setLabelFormat("%.2f"); self.axis_y.setLabelsColor(QColor("#8fa4bd")); self.axis_y.setGridLineColor(QColor("#20364f")); self.axis_y.setLinePenColor(QColor("#344b63"))
         self.price_chart.addAxis(self.axis_x,Qt.AlignmentFlag.AlignBottom); self.price_chart.addAxis(self.axis_y,Qt.AlignmentFlag.AlignLeft); self.price_series.attachAxis(self.axis_x); self.price_series.attachAxis(self.axis_y)
-        self.chart_view=QChartView(self.price_chart); self.chart_view.setMinimumHeight(300); self.chart_view.setRenderHint(QPainter.RenderHint.Antialiasing); self.chart_view.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding); cl.addWidget(self.chart_view); l.addWidget(chart,2)
-        bottom=QHBoxLayout(); bottom.setSpacing(13)
-        watch,wl=self._section("MARKET WATCH","Bid, ask and spread from the latest known quote.")
-        self.quote_table=self._make_quote_table(); wl.addWidget(self.quote_table); bottom.addWidget(watch,3)
-        pos,pl=self._section("POSITIONS","The current API permission is accounts-only and this build does not retrieve positions.")
-        pnote=QLabel("POSITION DATA UNAVAILABLE\n\nNo positions are being displayed because this application currently has read-only account and quote access. This is not a claim that the broker account has zero positions."); pnote.setObjectName("muted"); pnote.setWordWrap(True); pnote.setStyleSheet("padding:14px;background:#0b1726;border-radius:8px")
-        pl.addWidget(pnote); pl.addStretch(); bottom.addWidget(pos,2); l.addLayout(bottom)
+        self.chart_view=QChartView(self.price_chart); self.chart_view.setMinimumHeight(315); self.chart_view.setRenderHint(QPainter.RenderHint.Antialiasing); self.chart_view.setFrameShape(QFrame.Shape.NoFrame); self.chart_view.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding); cl.addWidget(self.chart_view)
+        chart.setMinimumWidth(600); chart.setMinimumHeight(410); main_row.addWidget(chart,7)
+
+        side=QVBoxLayout(); side.setSpacing(13)
+        account,al=self._section("BROKER / ACCOUNT","Authenticated account details only. Financial metrics are not requested by the current read-only build.")
+        self.account_id_label=QLabel("Account ID  —"); self.account_id_label.setObjectName("statusText")
+        self.account_type_label=QLabel("cTrader DEMO account"); self.account_type_label.setObjectName("positive")
+        self.account_data_note=QLabel("Balance, equity, margin and open positions are not loaded. No figures are estimated or fabricated."); self.account_data_note.setObjectName("muted"); self.account_data_note.setWordWrap(True)
+        al.addWidget(self.account_id_label); al.addWidget(self.account_type_label); al.addWidget(self.account_data_note); side.addWidget(account,1)
+
+        health,hl=self._section("SYSTEM HEALTH","Broker authentication, quote stream and trading permission are tracked separately.")
+        self.engine_status=QLabel("Waiting for cTrader demo connection"); self.engine_status.setObjectName("statusText"); hl.addWidget(self.engine_status)
+        self.feed_status=QLabel("Saved prices remain visible with their original timestamps. Initial snapshots are not marked live."); self.feed_status.setObjectName("muted"); self.feed_status.setWordWrap(True); hl.addWidget(self.feed_status)
+        self.market_state=QLabel("WAITING FOR MARKET DATA"); self.market_state.setObjectName("warning"); hl.addWidget(self.market_state)
+        self.health_broker=QLabel("●  cTrader connection     Not connected"); self.health_broker.setObjectName("warning")
+        self.health_feed=QLabel("●  Market data             Waiting"); self.health_feed.setObjectName("warning")
+        self.health_storage=QLabel("●  Local storage             Available"); self.health_storage.setObjectName("positive")
+        self.health_execution=QLabel("●  Order execution          Disabled / read only"); self.health_execution.setObjectName("warning")
+        for item in (self.health_broker,self.health_feed,self.health_storage,self.health_execution): hl.addWidget(item)
+        side.addWidget(health,1)
+        main_row.addLayout(side,3); l.addLayout(main_row,3)
+
+        lower=QHBoxLayout(); lower.setSpacing(13)
+        watch,wl=self._section("MARKET WATCH","Bid, ask, spread and quote age. Initial cTrader snapshots are not counted as live ticks.")
+        self.quote_table=self._make_quote_table(); wl.addWidget(self.quote_table); lower.addWidget(watch,7)
+        ops,ol=self._section("TRADING & PERFORMANCE","This release is market-data only. Order execution and trading-history retrieval are not active.")
+        self.positions_note=QLabel("OPEN POSITIONS\nNot queried\n\nThe account is authenticated, but position data is not requested by this build. This does not mean the account has zero positions.")
+        self.positions_note.setObjectName("muted"); self.positions_note.setWordWrap(True); self.positions_note.setStyleSheet("padding:13px;background:#0b1726;border:1px solid #1c3047;border-radius:9px")
+        ol.addWidget(self.positions_note)
+        self.performance_note=QLabel("PERFORMANCE METRICS\nNot available\n\nWin rate, profit factor and P/L will only appear after actual trade history is retrieved and reconciled.")
+        self.performance_note.setObjectName("muted"); self.performance_note.setWordWrap(True); self.performance_note.setStyleSheet("padding:13px;background:#0b1726;border:1px solid #1c3047;border-radius:9px")
+        ol.addWidget(self.performance_note); lower.addWidget(ops,3); l.addLayout(lower,2)
         return self._scroll_page(w)
 
     def _make_quote_table(self):
-        table=QTableWidget(4,5); table.setHorizontalHeaderLabels(["SYMBOL","BID","ASK","SPREAD","LAST QUOTE (UTC)"])
-        table.verticalHeader().setVisible(False); table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); table.setSelectionMode(QTableWidget.SelectionMode.NoSelection); table.setAlternatingRowColors(True); table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); table.setMinimumHeight(190)
+        table=QTableWidget(4,7); table.setHorizontalHeaderLabels(["INSTRUMENT","BID","ASK","SPREAD","MID","QUOTE AGE","SOURCE"])
+        table.verticalHeader().setVisible(False); table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); table.setSelectionMode(QTableWidget.SelectionMode.NoSelection); table.setAlternatingRowColors(True); table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); table.setMinimumHeight(190); table.setFixedHeight(205)
         self.quote_cells={}
         for row,sym in enumerate(WATCHLIST):
-            vals=[sym,"—","—","—","No saved quote"]
+            vals=[sym,"—","—","—","—","No quote","—"]
             for col,val in enumerate(vals):
                 item=QTableWidgetItem(val)
-                if col==0: item.setTextAlignment(Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter)
-                else: item.setTextAlignment(Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
+                item.setTextAlignment((Qt.AlignmentFlag.AlignLeft if col in (0,6) else Qt.AlignmentFlag.AlignRight)|Qt.AlignmentFlag.AlignVCenter)
                 table.setItem(row,col,item)
-            self.quote_cells[sym]=[table.item(row,c) for c in range(1,5)]
-        table.setFixedHeight(190)
+            self.quote_cells[sym]=[table.item(row,c) for c in range(1,7)]
         return table
 
     def markets_tab(self):
         w=QWidget(); l=QVBoxLayout(w); l.setContentsMargins(2,2,8,12); l.setSpacing(13)
-        p,pl=self._section("WATCHLIST","Live quotes update when cTrader sends a spot event. During market closure the last quote remains visible and is labelled stale.")
-        self.market_table=QTableWidget(4,6); self.market_table.setHorizontalHeaderLabels(["INSTRUMENT","BID","ASK","SPREAD","MID","QUOTE AGE"])
-        self.market_table.verticalHeader().setVisible(False); self.market_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.market_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection); self.market_table.setAlternatingRowColors(True); self.market_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        p,pl=self._section("MARKET WATCH","The first cTrader spot event after subscribing is a snapshot and may contain the closing price when the market is closed. Subsequent events are treated as price updates.")
+        self.market_table=QTableWidget(4,7); self.market_table.setHorizontalHeaderLabels(["INSTRUMENT","BID","ASK","SPREAD","MID","QUOTE AGE","SOURCE"])
+        self.market_table.verticalHeader().setVisible(False); self.market_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.market_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection); self.market_table.setAlternatingRowColors(True); self.market_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.market_table.setFixedHeight(230)
         self.market_cells={}
         for row,sym in enumerate(WATCHLIST):
-            for col,val in enumerate([sym,"—","—","—","—","No quote"]): self.market_table.setItem(row,col,QTableWidgetItem(val))
-            self.market_cells[sym]=[self.market_table.item(row,c) for c in range(1,6)]
+            for col,val in enumerate([sym,"—","—","—","—","No quote","—"]): self.market_table.setItem(row,col,QTableWidgetItem(val))
+            self.market_cells[sym]=[self.market_table.item(row,c) for c in range(1,7)]
         pl.addWidget(self.market_table); l.addWidget(p)
-        chart,cl=self._section("SELECTED MARKET","Switch instruments on the Overview page to change the price-history chart.")
-        cl.addWidget(QLabel("Chart data is a persisted sampled mid-price trace. OHLC history and candlestick rendering are not included in this release.")); l.addWidget(chart); l.addStretch()
+        detail,dl=self._section("DATA INTEGRITY","All stored quotes retain their original cTrader timestamp. When the market is closed the app keeps the last prices visible, marks them as snapshots and does not animate them as live data.")
+        self.markets_detail=QLabel("Last-known prices are retained locally in the quote database."); self.markets_detail.setObjectName("muted"); self.markets_detail.setWordWrap(True); dl.addWidget(self.markets_detail); l.addWidget(detail); l.addStretch()
         return self._scroll_page(w)
 
     def restore_quotes(self):
@@ -240,7 +289,8 @@ class MainWindow(QMainWindow):
                 latest=self.store.latest_quote(sym)
                 if latest:
                     stamp,bid,ask=latest; self.latest_quote_stamp[sym]=stamp
-                    self._set_quote_values(sym,bid,ask,stamp,"SAVED")
+                    self.quote_meta[sym]={"stamp":stamp,"event_kind":"saved","source":"LOCAL SAVE"}
+                    self._set_quote_values(sym,bid,ask,stamp,"LOCAL SAVE")
             self.refresh_price_chart(); self.refresh_feed_state()
         except Exception as exc: self.log("WARNING","DATA",f"Could not restore quote history: {exc}")
 
@@ -248,42 +298,90 @@ class MainWindow(QMainWindow):
         fmt=lambda x: "—" if x is None else (f"{x:.2f}" if symbol=="XAUUSD" else (f"{x:.3f}" if symbol=="USDJPY" else f"{x:.5f}"))
         spread=(ask-bid) if bid is not None and ask is not None else None
         mid=(ask+bid)/2 if bid is not None and ask is not None else (bid if bid is not None else ask)
-        vals=[fmt(bid),fmt(ask),fmt(spread),f"{stamp.replace('T',' ')[:19]} • {source}" if stamp else "No quote"]
+        age=self._quote_age(stamp) if stamp else "Unknown"
+        values=[fmt(bid),fmt(ask),fmt(spread),fmt(mid),age,source]
         if hasattr(self,"quote_cells") and symbol in self.quote_cells:
-            for item,val in zip(self.quote_cells[symbol],vals): item.setText(val)
+            for item,val in zip(self.quote_cells[symbol],values): item.setText(val)
         if hasattr(self,"market_cells") and symbol in self.market_cells:
-            mvals=[fmt(bid),fmt(ask),fmt(spread),fmt(mid),self._quote_age(stamp)]
-            for item,val in zip(self.market_cells[symbol],mvals): item.setText(val)
+            for item,val in zip(self.market_cells[symbol],values): item.setText(val)
 
     @staticmethod
     def _quote_age(stamp):
-        try:
-            return quote_age_label(stamp)
-        except Exception:
-            return "Unknown"
+        try: return quote_age_label(stamp)
+        except Exception: return "Unknown"
 
     def refresh_feed_state(self):
-        now_mono=time.monotonic()
-        fresh=[symbol for symbol,received in self.last_quote_received.items() if now_mono-received<90]
+        now_mono=time.monotonic(); now_utc=datetime.now(timezone.utc)
+        live=[]
+        for symbol, received in self.last_market_update_received.items():
+            if not self.connected or now_mono-received >= 90:
+                continue
+            meta=self.quote_meta.get(symbol,{})
+            if not meta.get("timestamp_verified"):
+                continue
+            try:
+                source_dt=datetime.fromisoformat(meta["stamp"].replace("Z","+00:00"))
+                if source_dt.tzinfo is None: source_dt=source_dt.replace(tzinfo=timezone.utc)
+                source_age=max(0.0,(now_utc-source_dt.astimezone(timezone.utc)).total_seconds())
+                if source_age < 90: live.append(symbol)
+            except (KeyError,TypeError,ValueError):
+                continue
         saved=[symbol for symbol in WATCHLIST if symbol in self.latest_quote_stamp]
-        label=market_feed_label(bool(fresh),bool(saved),datetime.now(timezone.utc))
-        self.market_state.setText(label)
-        self.market_state.setObjectName("positive" if fresh else "warning")
-        if fresh:
-            self.feed_status.setText("Fresh cTrader spot events received for: " + ", ".join(sorted(fresh)) + ". Other instruments may retain older quotes.")
-            self.metric_quotes.set_value(datetime.now(timezone.utc).strftime("%H:%M:%S UTC"))
-            self.metric_quotes.set_hint("Most recent event received in this session")
+        label=market_feed_label(bool(live),bool(saved),now_utc,connected=self.connected)
+        self.market_state.setText(label) if hasattr(self,"market_state") else None
+        if hasattr(self,"market_state"):
+            self.market_state.setObjectName("positive" if live else "warning")
+            self.market_state.style().unpolish(self.market_state); self.market_state.style().polish(self.market_state)
+        if live:
+            text="Live price updates received for: "+", ".join(sorted(live))+". Prices are time-stamped at source."
+            color="positive"; feed_short="Live price updates"
+        elif self.connected and saved and (now_utc.weekday()==5 or (now_utc.weekday()==6 and now_utc.hour<22) or (now_utc.weekday()==4 and now_utc.hour>=22)):
+            text="cTrader delivered the initial spot snapshots. Markets are closed for the weekend; these are last-session prices, not live ticks."
+            color="warning"; feed_short="Market closed · last session prices"
+        elif self.connected and saved:
+            text="Initial spot snapshots loaded. Waiting for a subsequent server-side price update before labelling any quote live."
+            color="warning"; feed_short="Connected · awaiting next price update"
         elif saved:
             newest=max(self.latest_quote_stamp.values())
-            self.feed_status.setText(f"Saved quotes retained. Latest stored quote: {newest.replace('T',' ')[:19]} UTC. These prices are not live.")
-            self.metric_quotes.set_value(self._quote_age(newest))
-            self.metric_quotes.set_hint("Age of newest saved quote — not a live update")
+            text=f"Disconnected or idle. Showing last-known prices; latest stored timestamp: {newest.replace('T',' ')[:19]} UTC."
+            color="warning"; feed_short="Last-known prices"
         else:
-            self.feed_status.setText("No current or saved quote data is available.")
-            self.metric_quotes.set_value("—")
-            self.metric_quotes.set_hint("No quote received yet")
-        self.market_state.style().unpolish(self.market_state)
-        self.market_state.style().polish(self.market_state)
+            text="No market quotes have been received or saved yet."
+            color="warning"; feed_short="Waiting for first quote"
+        if hasattr(self,"feed_status"):
+            self.feed_status.setText(text); self.feed_status.setObjectName("muted"); self.feed_status.style().unpolish(self.feed_status); self.feed_status.style().polish(self.feed_status)
+        if hasattr(self,"market_state"):
+            self.market_state.setText(label)
+        if saved:
+            newest=max(self.latest_quote_stamp.values())
+            if live:
+                update_stamps=[self.latest_quote_stamp.get(x) for x in live if self.latest_quote_stamp.get(x)]
+                stamp=max(update_stamps) if update_stamps else newest
+                self.metric_quotes.set_value(stamp[11:19]+" UTC" if len(stamp)>=19 else self._quote_age(stamp))
+                self.metric_quotes.set_hint("Most recent source timestamp for a price update")
+            else:
+                self.metric_quotes.set_value(self._quote_age(newest))
+                self.metric_quotes.set_hint("Age of the most recent known quote")
+        else:
+            self.metric_quotes.set_value("—"); self.metric_quotes.set_hint("No quote received yet")
+        if hasattr(self,"health_broker"):
+            self.health_broker.setText("●  cTrader connection     "+("Authenticated" if self.connected else "Disconnected"))
+            self.health_broker.setObjectName("positive" if self.connected else "warning")
+            self.health_feed.setText("●  Market data             "+feed_short)
+            self.health_feed.setObjectName("positive" if live else "warning")
+            self.health_execution.setText("●  Order execution          Disabled / read only")
+            for lab in (self.health_broker,self.health_feed,self.health_execution):
+                lab.style().unpolish(lab); lab.style().polish(lab)
+        for symbol, meta in self.quote_meta.items():
+            age = self._quote_age(meta.get("stamp"))
+            for mapping in (getattr(self,"quote_cells",{}), getattr(self,"market_cells",{})):
+                cells = mapping.get(symbol)
+                if cells and len(cells) >= 5:
+                    cells[4].setText(age)
+        if hasattr(self,"footer_status"):
+            self.footer_status.setText(("cTrader demo authenticated" if self.connected else "Not connected")+"  •  "+feed_short)
+            self.footer_dot.setObjectName("positive" if live else ("warning" if self.connected else "negative"))
+            self.footer_dot.style().unpolish(self.footer_dot); self.footer_dot.style().polish(self.footer_dot)
 
     def broker_tab(self):
         w=QWidget(); l=QVBoxLayout(w); l.setContentsMargins(2,2,8,12); l.setSpacing(13)
@@ -358,6 +456,10 @@ class MainWindow(QMainWindow):
         if "CONNECTED — cTrader DEMO account" in message:
             self.connected=True; self.connection_badge.setText("●  DEMO CONNECTED"); self.connection_badge.setObjectName("positive")
             self.metric_connection.set_value("Connected"); self.metric_connection.set_hint("cTrader demo account authenticated")
+            match=re.search(r"account (\d+)",message,re.IGNORECASE)
+            if match:
+                self.account_id=match.group(1)
+                self.account_id_label.setText("Account ID  "+self.account_id)
             self.engine_status.setText("cTrader demo account authenticated")
             self.log("INFO","BROKER",message)
         elif message.startswith(("DISCONNECTED","CONNECTION FAILED","ERROR")):
@@ -365,48 +467,86 @@ class MainWindow(QMainWindow):
             self.metric_connection.set_value("Disconnected"); self.metric_connection.set_hint("Saved quotes remain available")
             self.engine_status.setText("Broker connection unavailable")
             self.log("ERROR","BROKER",message)
-        elif message.startswith("Live price subscription"):
-            self.engine_status.setText("Account connected · waiting for market ticks"); self.log("INFO","MARKET DATA",message)
+        elif message.startswith(("Spot subscription queued","Live price subscription")):
+            self.engine_status.setText("Account authenticated · initial market snapshots requested")
+            self.log("INFO","MARKET DATA",message)
         else:self.log("INFO","BROKER",message)
         self.connection_badge.style().unpolish(self.connection_badge); self.connection_badge.style().polish(self.connection_badge)
+        self.refresh_feed_state()
 
     def on_market_quote(self,quote):
         symbol=quote.get("symbol")
         if symbol not in WATCHLIST:return
         bid=quote.get("bid"); ask=quote.get("ask"); event_ts=quote.get("timestamp")
-        try: stamp=datetime.fromtimestamp(float(event_ts)/1000,timezone.utc).isoformat(timespec="milliseconds") if event_ts else datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-        except (TypeError,ValueError,OSError): stamp=datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-        self.latest_quote_stamp[symbol]=stamp; self.last_quote_received[symbol]=time.monotonic()
-        self._set_quote_values(symbol,bid,ask,stamp,"FEED")
-        self.engine_status.setText("cTrader connected · receiving fresh market ticks")
+        timestamp_verified=bool(event_ts)
+        try:
+            stamp=datetime.fromtimestamp(float(event_ts)/1000,timezone.utc).isoformat(timespec="milliseconds") if timestamp_verified else datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        except (TypeError,ValueError,OSError):
+            timestamp_verified=False; stamp=datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        event_kind=quote.get("event_kind","initial_snapshot")
+        self.latest_quote_stamp[symbol]=stamp
+        self.last_quote_received[symbol]=time.monotonic()
+        if event_kind=="market_update": self.last_market_update_received[symbol]=time.monotonic()
+        source=("PRICE UPDATE" if event_kind=="market_update" else "INITIAL SNAPSHOT")
+        if not timestamp_verified: source += " · UNVERIFIED TIME"
+        elif max(0.0,(datetime.now(timezone.utc)-datetime.fromisoformat(stamp.replace("Z","+00:00")).astimezone(timezone.utc)).total_seconds()) >= 90:
+            source += " · STALE"
+        self.quote_meta[symbol]={"stamp":stamp,"event_kind":event_kind,"source":source,"timestamp_verified":timestamp_verified}
+        self._set_quote_values(symbol,bid,ask,stamp,source)
+        if event_kind=="market_update":
+            self.engine_status.setText("cTrader connected · receiving subsequent price updates")
+        elif self.connected:
+            self.engine_status.setText("cTrader connected · latest spot snapshots loaded")
         now=time.monotonic()
         if now-self.last_quote_persist.get(symbol,0)>=1.0:
             try:self.store.save_quote(symbol,bid,ask,stamp); self.last_quote_persist[symbol]=now
             except Exception as exc:self.log("ERROR","DATA",f"Could not persist quote: {exc}")
         if bid is not None and ask is not None:
             mid=(bid+ask)/2; points=self.price_points.setdefault(symbol,[]); points.append(mid)
-            if len(points)>600:del points[:-600]
+            if len(points)>2000:del points[:-2000]
             if symbol not in self.session_baseline:self.session_baseline[symbol]=mid
             if symbol==self.chart_symbol and not self.chart_refresh_timer.isActive():self.chart_refresh_timer.start()
         if now-self.last_quote_log.get(symbol,0)>=10:
-            self.log("DEBUG","QUOTE",f"{symbol} bid={bid} ask={ask}"); self.last_quote_log[symbol]=now
+            self.log("DEBUG","QUOTE",f"{symbol} bid={bid} ask={ask} event={event_kind} source_ts={stamp}"); self.last_quote_log[symbol]=now
         self.refresh_feed_state()
 
-    def change_chart_symbol(self,symbol):self.chart_symbol=symbol; self.refresh_price_chart()
+    def change_chart_symbol(self,symbol):
+        self.chart_symbol=symbol; self.refresh_price_chart()
 
     def refresh_price_chart(self):
-        points=self.price_points.get(self.chart_symbol,[]); self.price_series.clear()
-        for i,price in enumerate(points):self.price_series.append(i,price)
-        if points:
-            low=min(points); high=max(points); pad=max((high-low)*.12,abs(high)*.00002)
-            self.axis_x.setRange(0,max(10,len(points)-1)); self.axis_y.setRange(low-pad,high+pad)
-            fresh=self.chart_symbol in self.last_quote_received and time.monotonic()-self.last_quote_received[self.chart_symbol]<90
-            self.price_chart.setTitle(f"{self.chart_symbol} · {'live' if fresh else 'last saved'} sampled mid-price")
-            baseline=self.session_baseline.get(self.chart_symbol,points[0]); delta=points[-1]-baseline
+        points=self.price_points.get(self.chart_symbol,[])
+        self.axis_y.setLabelFormat("%.2f" if self.chart_symbol=="XAUUSD" else ("%.3f" if self.chart_symbol=="USDJPY" else "%.5f"))
+        mode=self.chart_range.currentIndex() if hasattr(self,"chart_range") else 1
+        limit={0:100,1:300,2:2000}.get(mode,300)
+        visible=points[-limit:]
+        self.price_series.clear()
+        for i,price in enumerate(visible): self.price_series.append(i,price)
+        if visible:
+            low=min(visible); high=max(visible); spread=high-low
+            pad=max(spread*.14,abs(high)*.000015,0.00001)
+            self.axis_x.setRange(0,max(10,len(visible)-1)); self.axis_y.setRange(low-pad,high+pad)
+            meta=self.quote_meta.get(self.chart_symbol,{})
+            source=meta.get("source","LOCAL SAVE")
+            stamp=meta.get("stamp",self.latest_quote_stamp.get(self.chart_symbol,""))
+            age=self._quote_age(stamp) if stamp else "unknown age"
+            meta_live=self.quote_meta.get(self.chart_symbol,{})
+            live=False
+            if self.connected and self.chart_symbol in self.last_market_update_received and time.monotonic()-self.last_market_update_received[self.chart_symbol]<90 and meta_live.get("timestamp_verified"):
+                try:
+                    qdt=datetime.fromisoformat(meta_live["stamp"].replace("Z","+00:00"))
+                    if qdt.tzinfo is None:qdt=qdt.replace(tzinfo=timezone.utc)
+                    live=max(0.0,(datetime.now(timezone.utc)-qdt.astimezone(timezone.utc)).total_seconds())<90
+                except Exception:live=False
+            self.price_chart.setTitle(f"{self.chart_symbol}  ·  {'LIVE PRICE UPDATES' if live else 'LAST KNOWN PRICE HISTORY'}")
+            baseline=visible[0]; delta=visible[-1]-baseline
             pip_size=.01 if self.chart_symbol.endswith("JPY") or self.chart_symbol=="XAUUSD" else .0001
             units=delta/pip_size; unit="points" if self.chart_symbol=="XAUUSD" else "pips"
-            self.pips_label.setText(f"MOVE ACROSS SAMPLES  {units:+.1f} {unit}")
-        else:self.price_chart.setTitle(f"{self.chart_symbol} · waiting for quotes"); self.pips_label.setText("MOVE ACROSS SAMPLES  —")
+            self.pips_label.setText(f"CHANGE IN VIEW  {units:+.1f} {unit}")
+            self.chart_status.setText(f"{len(visible)} saved samples  •  Latest quote {age} old  •  Source: {source}")
+        else:
+            self.price_chart.setTitle(f"{self.chart_symbol}  ·  WAITING FOR PRICE HISTORY")
+            self.pips_label.setText("CHANGE IN VIEW  —")
+            self.chart_status.setText("No saved quote samples are available for this instrument yet.")
 
     def open_data_folder(self):APP_DATA_DIR.mkdir(parents=True,exist_ok=True); QDesktopServices.openUrl(QUrl.fromLocalFile(str(APP_DATA_DIR)))
 
