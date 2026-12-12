@@ -1,7 +1,8 @@
-"""cTrader Open API demo OAuth + account-authentication bootstrap.
+"""cTrader Open API DEMO connection and guarded execution primitives.
 
-This module deliberately does not place, amend or close orders. It establishes
-an authenticated DEMO session only; execution is a separate gated milestone.
+All execution requests are restricted to a cTrader DEMO account and require an
+OAuth token with the trading scope. Live accounts are rejected by every order
+method. The application layer supplies additional risk and confirmation gates.
 """
 from __future__ import annotations
 import threading
@@ -95,7 +96,7 @@ class OAuthCallbackServer:
         return self.code
 
 
-def build_authorize_url(client_id: str, scope="accounts") -> str:
+def build_authorize_url(client_id: str, scope="trading") -> str:
     params = {"client_id": client_id, "redirect_uri": REDIRECT_URI, "scope": scope, "product": "web"}
     return AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
 
@@ -113,7 +114,12 @@ def exchange_code(client_id: str, client_secret: str, code: str) -> dict:
 
 
 class DemoApiSession:
-    """Authenticated cTrader DEMO session with read-only live spot subscriptions."""
+    """Authenticated cTrader DEMO session with spot data and guarded order operations.
+
+    The transport is hard-pinned to the DEMO endpoint. Live-account tokens are
+    rejected, and write methods require the cTrader trading scope plus account
+    permissions.
+    """
     WATCHLIST = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")
 
     def __init__(self, client_id, client_secret, access_token, status_callback, quote_callback=None):
@@ -131,6 +137,26 @@ class DemoApiSession:
         self._client = None
         self._reactor = None
         self._trendbar_period_enum = None
+        self._protobuf_extract = None
+        self.trading_permission = False
+        self.is_demo = False
+        self.is_limited_risk = False
+        self.access_rights = None
+        self.account_balance = None
+        self.money_digits = 2
+        self.deposit_asset_id = None
+        self.last_order_error = None
+        self.last_reconcile_monotonic = 0.0
+        self.asset_names = {}
+        self.symbol_metadata = {}
+        self.symbols_by_id = {}
+        self.latest_quotes_by_id = {}
+        self.positions = []
+        self.pending_orders = []
+        self._subscribed_symbol_ids = set()
+        self._requested_conversion_assets = set()
+        self._pending_request_types = {}
+        self._message_types = {}
 
     @staticmethod
     def _normalise_symbol(name):
@@ -151,11 +177,52 @@ class DemoApiSession:
                 ProtoOASymbolsListReq, ProtoOASymbolsListRes,
                 ProtoOASubscribeSpotsReq, ProtoOASpotEvent,
                 ProtoOAGetTrendbarsReq, ProtoOAGetTrendbarsRes,
+                ProtoOATraderReq, ProtoOATraderRes,
+                ProtoOAAssetListReq, ProtoOAAssetListRes,
+                ProtoOASymbolByIdReq, ProtoOASymbolByIdRes,
+                ProtoOASymbolsForConversionReq, ProtoOASymbolsForConversionRes,
+                ProtoOAReconcileReq, ProtoOAReconcileRes,
+                ProtoOANewOrderReq, ProtoOAExecutionEvent,
+                ProtoOAAmendPositionSLTPReq, ProtoOAClosePositionReq,
+                ProtoOAGetPositionUnrealizedPnLReq, ProtoOAGetPositionUnrealizedPnLRes,
+                ProtoOAExpectedMarginReq, ProtoOAExpectedMarginRes,
+                ProtoOATraderUpdatedEvent, ProtoOAOrderErrorEvent,
             )
-            from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOATrendbarPeriod
+            from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+                ProtoOATrendbarPeriod, ProtoOAOrderType, ProtoOATradeSide, ProtoOATimeInForce,
+                ProtoOAClientPermissionScope,
+            )
             from twisted.internet import reactor
 
             self._trendbar_period_enum = ProtoOATrendbarPeriod
+            self._protobuf_extract = Protobuf.extract
+            self._message_types = {
+                "ProtoOATraderReq": ProtoOATraderReq,
+                "ProtoOAAssetListReq": ProtoOAAssetListReq,
+                "ProtoOASymbolByIdReq": ProtoOASymbolByIdReq,
+                "ProtoOASymbolsForConversionReq": ProtoOASymbolsForConversionReq,
+                "ProtoOAReconcileReq": ProtoOAReconcileReq,
+                "ProtoOANewOrderReq": ProtoOANewOrderReq,
+                "ProtoOAAmendPositionSLTPReq": ProtoOAAmendPositionSLTPReq,
+                "ProtoOAClosePositionReq": ProtoOAClosePositionReq,
+                "ProtoOAGetPositionUnrealizedPnLReq": ProtoOAGetPositionUnrealizedPnLReq,
+                "ProtoOAExpectedMarginReq": ProtoOAExpectedMarginReq,
+                "ProtoOAOrderType": ProtoOAOrderType,
+                "ProtoOATradeSide": ProtoOATradeSide,
+                "ProtoOATimeInForce": ProtoOATimeInForce,
+            }
+            self._expected_types = {
+                "ProtoOATraderRes": ProtoOATraderRes,
+                "ProtoOAAssetListRes": ProtoOAAssetListRes,
+                "ProtoOASymbolByIdRes": ProtoOASymbolByIdRes,
+                "ProtoOASymbolsForConversionRes": ProtoOASymbolsForConversionRes,
+                "ProtoOAReconcileRes": ProtoOAReconcileRes,
+                "ProtoOAExecutionEvent": ProtoOAExecutionEvent,
+                "ProtoOAGetPositionUnrealizedPnLRes": ProtoOAGetPositionUnrealizedPnLRes,
+                "ProtoOAExpectedMarginRes": ProtoOAExpectedMarginRes,
+                "ProtoOAOrderErrorEvent": ProtoOAOrderErrorEvent,
+            }
+            self._permission_scope_enum = ProtoOAClientPermissionScope
             client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
             state = {"account_id": None}
             self._client = client
@@ -226,67 +293,165 @@ class DemoApiSession:
 
                 elif isinstance(msg, ProtoOAGetAccountListByAccessTokenRes):
                     accounts = [a for a in msg.ctidTraderAccount if not a.isLive]
+                    self.trading_permission = int(getattr(msg, "permissionScope", 0)) == 1
                     if not accounts:
-                        self.status("No demo accounts returned. Re-authorise and grant access to the demo account.")
+                        self.status("No cTrader DEMO accounts were granted. Live accounts are deliberately not supported by this build.")
                         return
                     account = accounts[0]
+                    self.is_demo = not bool(getattr(account, "isLive", False))
                     req = ProtoOAAccountAuthReq()
                     req.ctidTraderAccountId = account.ctidTraderAccountId
                     req.accessToken = self.access_token
                     send_request(c, req, "demo-account authentication")
-                    self.status(f"Demo account found ({account.ctidTraderAccountId}); authenticating…")
+                    scope_text = "TRADING permission granted" if self.trading_permission else "READ-ONLY permission only; re-authorise with trading permission"
+                    self.status(f"Demo account found ({account.ctidTraderAccountId}); {scope_text}; authenticating…")
 
                 elif isinstance(msg, ProtoOAAccountAuthRes):
                     self.account_id = int(msg.ctidTraderAccountId)
                     state["account_id"] = self.account_id
-                    self.status(f"CONNECTED — cTrader DEMO account {self.account_id} authenticated. Loading available symbols…")
-                    req = ProtoOASymbolsListReq()
-                    req.ctidTraderAccountId = self.account_id
+                    self.status(f"CONNECTED — cTrader DEMO account {self.account_id} authenticated. Loading account, symbol and protection metadata…")
+                    trader_req = ProtoOATraderReq(); trader_req.ctidTraderAccountId = self.account_id
+                    send_request(c, trader_req, "demo trader details")
+                    asset_req = ProtoOAAssetListReq(); asset_req.ctidTraderAccountId = self.account_id
+                    send_request(c, asset_req, "deposit currency details")
+                    req = ProtoOASymbolsListReq(); req.ctidTraderAccountId = self.account_id
                     send_request(c, req, "symbol-list retrieval")
+                    reconcile = ProtoOAReconcileReq(); reconcile.ctidTraderAccountId = self.account_id
+                    reconcile.returnProtectionOrders = True
+                    send_request(c, reconcile, "initial position reconciliation")
+
+                elif isinstance(msg, ProtoOATraderUpdatedEvent):
+                    trader = msg.trader
+                    self.money_digits = int(getattr(trader, "moneyDigits", self.money_digits))
+                    self.account_balance = int(trader.balance) / (10 ** self.money_digits)
+                    self.is_limited_risk = bool(getattr(trader, "isLimitedRisk", False))
+                    self.access_rights = int(getattr(trader, "accessRights", -1))
+                    self.status(f"Demo account balance updated: {self.account_balance:.2f}; accessRights={self.access_rights}.")
+
+                elif isinstance(msg, ProtoOATraderRes):
+                    trader = msg.trader
+                    self.money_digits = int(getattr(trader, "moneyDigits", 2))
+                    self.account_balance = int(trader.balance) / (10 ** self.money_digits)
+                    self.deposit_asset_id = int(getattr(trader, "depositAssetId", 0))
+                    self.is_limited_risk = bool(getattr(trader, "isLimitedRisk", False))
+                    self.access_rights = int(getattr(trader, "accessRights", -1))
+                    self.status(f"Demo account details loaded: balance {self.account_balance:.2f}; deposit asset id {self.deposit_asset_id}; limited-risk={self.is_limited_risk}; accessRights={self.access_rights}.")
+                    self._request_conversion_chains(c)
+
+                elif isinstance(msg, ProtoOAAssetListRes):
+                    self.asset_names = {int(a.assetId): str(a.name) for a in msg.asset}
+                    self.status("Account deposit currency metadata loaded: " + ", ".join(self.asset_names.values()))
+                    self._request_conversion_chains(c)
 
                 elif isinstance(msg, ProtoOASymbolsListRes):
                     wanted = set(self.WATCHLIST)
                     found = {}
                     for symbol in msg.symbol:
                         key = self._normalise_symbol(symbol.symbolName)
+                        symbol_id = int(symbol.symbolId)
+                        self.symbols_by_id[symbol_id] = key
                         if key in wanted and getattr(symbol, "enabled", True):
-                            found[key] = int(symbol.symbolId)
+                            found[key] = symbol_id
                             self.symbol_digits[key] = int(getattr(symbol, "digits", 5))
                     self.symbols = found
                     missing = sorted(wanted - set(found))
                     if not found:
                         self.status("Account connected, but none of the requested watchlist symbols are available. Check symbol names in this account.")
                         return
-                    req = ProtoOASubscribeSpotsReq()
-                    req.ctidTraderAccountId = self.account_id
-                    req.symbolId.extend(found.values())
-                    req.subscribeToSpotTimestamp = True
-                    send_request(c, req, "live-price subscription")
-                    msg_text = "Spot subscription queued for " + ", ".join(found.keys()) + "; waiting for initial snapshots"
-                    if missing:
-                        msg_text += "; unavailable: " + ", ".join(missing)
+                    req = ProtoOASubscribeSpotsReq(); req.ctidTraderAccountId = self.account_id
+                    req.symbolId.extend(found.values()); req.subscribeToSpotTimestamp = True
+                    send_request(c, req, "watchlist spot subscription")
+                    self._subscribed_symbol_ids.update(found.values())
+                    full_req = ProtoOASymbolByIdReq(); full_req.ctidTraderAccountId = self.account_id
+                    full_req.symbolId.extend(found.values())
+                    send_request(c, full_req, "full watchlist symbol metadata")
+                    msg_text = "Spot subscription queued for " + ", ".join(found.keys()) + "; loading trade contract specifications"
+                    if missing: msg_text += "; unavailable: " + ", ".join(missing)
                     self.status(msg_text)
+
+                elif isinstance(msg, ProtoOASymbolByIdRes):
+                    for symbol in msg.symbol:
+                        sid = int(symbol.symbolId)
+                        name = self._normalise_symbol(getattr(symbol, "symbolName", self.symbols_by_id.get(sid, str(sid))))
+                        self.symbols_by_id[sid] = name
+                        self.symbol_metadata[sid] = {
+                            "symbol_id": sid, "symbol": name,
+                            "digits": int(getattr(symbol, "digits", 5)),
+                            "pip_position": int(getattr(symbol, "pipPosition", 4)),
+                            "base_asset_id": int(getattr(symbol, "baseAssetId", 0)),
+                            "quote_asset_id": int(getattr(symbol, "quoteAssetId", 0)),
+                            "min_volume": int(getattr(symbol, "minVolume", 0)),
+                            "step_volume": int(getattr(symbol, "stepVolume", 0)),
+                            "max_volume": int(getattr(symbol, "maxVolume", 0)),
+                            "lot_size": int(getattr(symbol, "lotSize", 0)),
+                            "distance_set_in": int(getattr(symbol, "distanceSetIn", -1)),
+                            "sl_distance": int(getattr(symbol, "slDistance", -1)),
+                            "tp_distance": int(getattr(symbol, "tpDistance", -1)),
+                            "guaranteed_stop_loss": bool(getattr(symbol, "guaranteedStopLoss", False)),
+                            "trading_mode": int(getattr(symbol, "tradingMode", 0)),
+                            "short_selling_enabled": bool(getattr(symbol, "enableShortSelling", True)),
+                        }
+                        if name in self.symbols:
+                            self.symbol_digits[name] = int(getattr(symbol, "digits", 5))
+                    self._request_conversion_chains(c)
+                    self._subscribe_conversion_spots(c)
+
+                elif isinstance(msg, ProtoOASymbolsForConversionRes):
+                    new_ids = []
+                    for symbol in msg.symbol:
+                        sid = int(symbol.symbolId)
+                        self.symbols_by_id[sid] = self._normalise_symbol(symbol.symbolName)
+                        if sid not in self.symbol_metadata:
+                            new_ids.append(sid)
+                    if new_ids:
+                        full_req = ProtoOASymbolByIdReq(); full_req.ctidTraderAccountId = self.account_id
+                        full_req.symbolId.extend(sorted(set(new_ids)))
+                        send_request(c, full_req, "conversion symbol metadata")
+
+                elif isinstance(msg, ProtoOAReconcileRes):
+                    self.positions = list(msg.position)
+                    self.pending_orders = list(msg.order)
+                    self.last_reconcile_monotonic = time.monotonic()
+                    self.status(f"DEMO RECONCILED — {len(self.positions)} open positions, {len(self.pending_orders)} pending orders.")
+
+                elif isinstance(msg, ProtoOAExecutionEvent):
+                    # Execution events are also surfaced through the general message
+                    # callback. The request Deferred receives its correlated response;
+                    # reconciliation remains the source of truth for actual positions.
+                    if getattr(msg, "errorCode", ""):
+                        self.last_order_error = str(msg.errorCode)
+                        self.status(f"DEMO ORDER EXECUTION ERROR: {msg.errorCode}")
+
+                elif isinstance(msg, ProtoOAOrderErrorEvent):
+                    self.last_order_error = str(getattr(msg, "errorCode", "Order rejected"))
+                    desc = str(getattr(msg, "description", ""))
+                    self.status(f"DEMO ORDER REJECTED: {self.last_order_error} {desc}".strip())
 
                 elif isinstance(msg, ProtoOASpotEvent):
                     symbol_id = int(msg.symbolId)
-                    name = next((n for n, sid in self.symbols.items() if sid == symbol_id), None)
+                    name = self.symbols_by_id.get(symbol_id)
                     if not name:
                         return
                     # cTrader Open API spot values are represented in 1/100000 price units.
-                    quote = self.latest.setdefault(name, {"symbol": name, "bid": None, "ask": None, "timestamp": None})
-                    # cTrader explicitly sends one initial snapshot after subscription,
-                    # including closing prices while the market is closed. Only subsequent
-                    # events are classified as post-snapshot market updates.
-                    initial_snapshot = name not in self._seen_spot_symbols
-                    self._seen_spot_symbols.add(name)
+                    previous = self.latest_quotes_by_id.get(symbol_id, {"symbol": name, "bid": None, "ask": None, "timestamp": None})
+                    quote = dict(previous)
+                    # Only the first snapshot for a symbol is a snapshot; every subsequent
+                    # event can be a live update. Conversion symbols are retained too.
+                    initial_snapshot = symbol_id not in self._seen_spot_symbols
+                    self._seen_spot_symbols.add(symbol_id)
                     if msg.HasField("bid"):
                         quote["bid"] = int(msg.bid) / 100000.0
                     if msg.HasField("ask"):
                         quote["ask"] = int(msg.ask) / 100000.0
                     if msg.HasField("timestamp"):
                         quote["timestamp"] = int(msg.timestamp)
+                    quote["symbol"] = name
                     quote["event_kind"] = "initial_snapshot" if initial_snapshot else "market_update"
-                    self.quote_callback(dict(quote))
+                    quote["received_monotonic"] = time.monotonic()
+                    self.latest_quotes_by_id[symbol_id] = dict(quote)
+                    if name in self.WATCHLIST:
+                        self.latest[name] = dict(quote)
+                        self.quote_callback(dict(quote))
 
                 elif isinstance(msg, ProtoOAErrorRes):
                     self.status(f"cTrader API error {getattr(msg, 'errorCode', '')}: {getattr(msg, 'description', '')}")
@@ -300,6 +465,201 @@ class DemoApiSession:
         except Exception as exc:
             self.status("ERROR starting cTrader API session: " + str(exc))
 
+
+    def _request_conversion_chains(self, connection):
+        """Request broker-approved conversion symbol paths for each watched quote asset."""
+        if not self.account_id or not self.deposit_asset_id:
+            return
+        message_type = self._message_types.get("ProtoOASymbolsForConversionReq")
+        if message_type is None:
+            return
+        quote_assets = {int(meta.get("quote_asset_id", 0)) for meta in self.symbol_metadata.values()
+                       if meta.get("symbol") in self.WATCHLIST and int(meta.get("quote_asset_id", 0)) > 0}
+        for asset_id in quote_assets:
+            if asset_id == self.deposit_asset_id or asset_id in self._requested_conversion_assets:
+                continue
+            req = message_type(); req.ctidTraderAccountId = self.account_id
+            req.firstAssetId = asset_id; req.lastAssetId = self.deposit_asset_id
+            self._requested_conversion_assets.add(asset_id)
+            try:
+                d = connection.send(req, responseTimeoutInSeconds=25)
+                d.addErrback(lambda failure: self.status("Conversion-chain request failed: " + str(failure)) or None)
+            except Exception as exc:
+                self.status("Conversion-chain request failed: " + str(exc))
+
+    def _subscribe_conversion_spots(self, connection):
+        ids = [sid for sid in self.symbol_metadata if sid not in self._subscribed_symbol_ids]
+        if not ids or not self.account_id:
+            return
+        req = None
+        try:
+            from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOASubscribeSpotsReq
+            req = ProtoOASubscribeSpotsReq(); req.ctidTraderAccountId = self.account_id
+            req.symbolId.extend(ids); req.subscribeToSpotTimestamp = True
+            d = connection.send(req, responseTimeoutInSeconds=25)
+            d.addErrback(lambda failure: self.status("Conversion spot subscription failed: " + str(failure)) or None)
+            self._subscribed_symbol_ids.update(ids)
+        except Exception as exc:
+            self.status("Conversion spot subscription failed: " + str(exc))
+
+    def trading_context(self) -> dict:
+        """Return a detached snapshot for risk sizing and execution preflight."""
+        return {
+            "connected": bool(self.account_id and self._client and getattr(self._client, "isConnected", False)),
+            "is_live": False if self.is_demo else None,
+            "trading_permission": bool(self.trading_permission),
+            "is_limited_risk": bool(self.is_limited_risk),
+            "access_rights": self.access_rights,
+            "account_id": self.account_id,
+            "balance": self.account_balance,
+            "money_digits": self.money_digits,
+            "deposit_asset_id": self.deposit_asset_id,
+            "deposit_currency": self.asset_names.get(int(self.deposit_asset_id or 0), "Unknown"),
+            "asset_names": dict(self.asset_names),
+            "symbols": dict(self.symbols),
+            "symbols_by_id": dict(self.symbols_by_id),
+            "symbol_metadata": {k: dict(v) for k, v in self.symbol_metadata.items()},
+            "quotes_by_id": {k: dict(v) for k, v in self.latest_quotes_by_id.items()},
+            "positions": list(self.positions),
+            "pending_orders": list(self.pending_orders),
+        }
+
+    def _async_api_request(self, request_name: str, expected_name: str, fields: dict, timeout: int = 25) -> Future:
+        future = Future()
+        if not self._reactor or not self._client or not self.account_id:
+            future.set_exception(RuntimeError("cTrader demo session is not ready.")); return future
+        if not self.is_demo:
+            future.set_exception(PermissionError("Only DEMO account requests are permitted.")); return future
+        write_requests = {"ProtoOANewOrderReq", "ProtoOAAmendPositionSLTPReq", "ProtoOAClosePositionReq"}
+        if request_name in write_requests and not self.trading_permission:
+            future.set_exception(PermissionError("The cTrader token does not have trading permission. Re-authorise with scope=trading.")); return future
+        if request_name in write_requests and self.is_limited_risk:
+            future.set_exception(PermissionError("Limited-risk accounts are not enabled in this demo-execution build; no order was sent.")); return future
+        # cTrader accessRights: FULL_ACCESS=0, CLOSE_ONLY=1, NO_TRADING=2.
+        # Opening/amending is permitted only under FULL_ACCESS. Emergency and
+        # daily-loss closes remain permitted under CLOSE_ONLY.
+        if request_name in {"ProtoOANewOrderReq", "ProtoOAAmendPositionSLTPReq"} and self.access_rights != 0:
+            future.set_exception(PermissionError("The cTrader account is not FULL_ACCESS; opening/amending is blocked.")); return future
+        if request_name == "ProtoOAClosePositionReq" and self.access_rights not in (0, 1):
+            future.set_exception(PermissionError("The cTrader account does not permit closing positions; inspect the broker account immediately.")); return future
+
+        def _send():
+            try:
+                request_type = self._message_types[request_name]
+                request = request_type()
+                for key, value in fields.items():
+                    setattr(request, key, value)
+                deferred = self._client.send(request, responseTimeoutInSeconds=timeout)
+                def _success(raw):
+                    try:
+                        decoded = self._protobuf_extract(raw)
+                        expected = self._expected_types[expected_name]
+                        if not isinstance(decoded, expected):
+                            if hasattr(decoded, "errorCode"):
+                                raise RuntimeError(f"cTrader {decoded.errorCode}: {getattr(decoded, 'description', '')}")
+                            raise RuntimeError(f"Unexpected cTrader response {type(decoded).__name__}; expected {expected_name}.")
+                        if not future.done(): future.set_result(decoded)
+                    except Exception as exc:
+                        if not future.done(): future.set_exception(exc)
+                    return raw
+                def _failure(failure):
+                    try: detail = failure.getErrorMessage()
+                    except Exception: detail = str(failure)
+                    if not future.done(): future.set_exception(RuntimeError(detail))
+                    return None
+                deferred.addCallbacks(_success, _failure)
+            except Exception as exc:
+                if not future.done(): future.set_exception(exc)
+        try: self._reactor.callFromThread(_send)
+        except Exception as exc:
+            if not future.done(): future.set_exception(exc)
+        return future
+
+    def reconcile_positions(self) -> Future:
+        req = self._message_types.get("ProtoOAReconcileReq")
+        if req is None:
+            f = Future(); f.set_exception(RuntimeError("cTrader reconciliation is unavailable.")); return f
+        return self._async_api_request("ProtoOAReconcileReq", "ProtoOAReconcileRes",
+                                       {"ctidTraderAccountId": int(self.account_id), "returnProtectionOrders": True})
+
+    def submit_market_order(self, symbol: str, side: str, volume_cents: int, label: str) -> Future:
+        if not self.trading_permission:
+            f = Future(); f.set_exception(PermissionError("Trading permission not granted.")); return f
+        if not self.is_demo:
+            f = Future(); f.set_exception(PermissionError("Live account trading is locked in this build.")); return f
+        sid = self.symbols.get(str(symbol).upper())
+        if not sid:
+            f = Future(); f.set_exception(ValueError(f"Symbol {symbol} is not available.")); return f
+        order_type = self._message_types.get("ProtoOAOrderType")
+        trade_side = self._message_types.get("ProtoOATradeSide")
+        if order_type is None or trade_side is None:
+            f = Future(); f.set_exception(RuntimeError("cTrader order enums are not loaded.")); return f
+        try:
+            order_value = order_type.Value("MARKET")
+            side_value = trade_side.Value(str(side).upper())
+        except Exception as exc:
+            f = Future(); f.set_exception(RuntimeError(f"Could not encode cTrader order type/side: {exc}")); return f
+        if str(side).upper() == "SELL":
+            meta = next((m for m in self.symbol_metadata.values() if m.get("symbol") == str(symbol).upper()), {})
+            if not meta.get("short_selling_enabled", False):
+                f = Future(); f.set_exception(PermissionError(f"Short selling is disabled for {symbol} on this demo account.")); return f
+        self.last_order_error = None
+        return self._async_api_request("ProtoOANewOrderReq", "ProtoOAExecutionEvent", {
+            "ctidTraderAccountId": int(self.account_id), "symbolId": int(sid),
+            "orderType": order_value, "tradeSide": side_value,
+            "timeInForce": self._message_types["ProtoOATimeInForce"].Value("IMMEDIATE_OR_CANCEL"),
+            "volume": int(volume_cents), "label": str(label)[:100],
+            "comment": "MT5 Auto Trader DEMO", "clientOrderId": str(label)[:50],
+        }, timeout=35)
+
+    def amend_position_protection(self, position_id: int, stop_loss: float, take_profit: float) -> Future:
+        return self._async_api_request("ProtoOAAmendPositionSLTPReq", "ProtoOAExecutionEvent", {
+            "ctidTraderAccountId": int(self.account_id), "positionId": int(position_id),
+            "stopLoss": float(stop_loss), "takeProfit": float(take_profit),
+        }, timeout=30)
+
+    def close_demo_position(self, position_id: int, volume_cents: int) -> Future:
+        return self._async_api_request("ProtoOAClosePositionReq", "ProtoOAExecutionEvent", {
+            "ctidTraderAccountId": int(self.account_id), "positionId": int(position_id),
+            "volume": int(volume_cents),
+        }, timeout=30)
+
+    def get_expected_margin(self, symbol: str, volume_cents: int) -> Future:
+        """Ask cTrader for the account-currency margin estimate before an order."""
+        future = Future()
+        sid = self.symbols.get(str(symbol).upper())
+        if not sid:
+            future.set_exception(ValueError(f"Symbol {symbol} is unavailable.")); return future
+        if not self._reactor or not self._client or not self.account_id:
+            future.set_exception(RuntimeError("cTrader demo session is not ready.")); return future
+        def _send():
+            try:
+                req = self._message_types["ProtoOAExpectedMarginReq"]()
+                req.ctidTraderAccountId = int(self.account_id)
+                req.symbolId = int(sid)
+                req.volume.append(int(volume_cents))
+                d = self._client.send(req, responseTimeoutInSeconds=20)
+                def _ok(raw):
+                    try:
+                        msg = self._protobuf_extract(raw)
+                        if not isinstance(msg, self._expected_types["ProtoOAExpectedMarginRes"]):
+                            raise RuntimeError(f"Unexpected expected-margin response: {type(msg).__name__}")
+                        if not future.done(): future.set_result(msg)
+                    except Exception as exc:
+                        if not future.done(): future.set_exception(exc)
+                    return raw
+                def _err(failure):
+                    if not future.done(): future.set_exception(RuntimeError(failure.getErrorMessage()))
+                    return None
+                d.addCallbacks(_ok, _err)
+            except Exception as exc:
+                if not future.done(): future.set_exception(exc)
+        self._reactor.callFromThread(_send)
+        return future
+
+    def get_unrealized_pnl(self) -> Future:
+        return self._async_api_request("ProtoOAGetPositionUnrealizedPnLReq", "ProtoOAGetPositionUnrealizedPnLRes",
+                                       {"ctidTraderAccountId": int(self.account_id)}, timeout=20)
 
     def request_trendbars(self, symbol: str, period: str, from_ms: int, to_ms: int, count: int = 1000) -> Future:
         """Request a single historical OHLC page on the existing cTrader reactor.

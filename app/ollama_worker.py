@@ -12,7 +12,7 @@ class OllamaWorker(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, task: str, model: str = "", store=None, symbol="XAUUSD", timeframe="M5", risk_ceiling=0.25, parent=None):
+    def __init__(self, task: str, model: str = "", store=None, symbol="XAUUSD", timeframe="M5", risk_ceiling=0.25, automatic=False, parent=None):
         super().__init__(parent)
         self.task = task
         self.model = model
@@ -20,6 +20,7 @@ class OllamaWorker(QThread):
         self.symbol = symbol
         self.timeframe = timeframe
         self.risk_ceiling = float(risk_ceiling)
+        self.automatic = bool(automatic)
 
     def run(self):
         try:
@@ -47,14 +48,18 @@ class OllamaWorker(QThread):
                 # Use up to 20,000 of the most recent locally stored candles to
                 # build a richer multi-horizon feature summary without sending
                 # a huge raw candle series into the model context.
-                candles = self.store.load_candles(self.symbol, self.timeframe, limit=20_000)
+                candles = self.store.load_merged_candles(self.symbol, self.timeframe, limit=20_000)
                 features = build_market_features(candles)
                 result = assess_with_ollama(self.model, features)
                 effective = effective_ai_risk(self.risk_ceiling, result)
                 self.store.save_ai_assessment(self.model, self.symbol, self.timeframe, result, features)
+                import time
                 self.succeeded.emit({"task": "risk", "symbol": self.symbol, "timeframe": self.timeframe,
                                      "features": features, "assessment": result,
-                                     "effective_risk_pct": effective, "ceiling_pct": self.risk_ceiling})
+                                     "effective_risk_pct": effective, "ceiling_pct": self.risk_ceiling,
+                                     "automatic": self.automatic,
+                                     "last_candle_time_ms": int(candles[-1]["time_ms"]),
+                                     "assessed_at_ms": int(time.time() * 1000)})
             else:
                 raise ValueError(f"Unknown Ollama task: {self.task}")
         except Exception as exc:

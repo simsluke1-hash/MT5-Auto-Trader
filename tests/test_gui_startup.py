@@ -18,10 +18,21 @@ def test_main_window_builds_and_risk_preview_updates():
         assert hasattr(window, "risk_hint")
         assert "MAXIMUM RISK" in window.risk_preview.text()
 
-        # Exercise the saved/user slider path that previously crashed startup.
-        window.risk_slider.setValue(6)
-        assert "0.30%" in window.risk_preview.text()
+        # Exercise the demo-constrained risk slider and startup path.
+        window.risk_slider.setValue(5)
+        assert window.risk_slider.maximum() == 5
+        assert "0.25%" in window.risk_preview.text()
         assert window.risk_hint.text()
+        assert hasattr(window, "candle_series")
+        assert window.chart_tf_selector.currentText() == "M5"
+        assert window.dashboard_coverage_table.rowCount() == 4
+        assert not window.auto_risk_enabled
+        assert not window.auto_risk_toggle.isChecked()
+        assert hasattr(window, "demo_start_btn")
+        assert not window.demo_start_btn.isEnabled()
+        assert not window.demo_consent.isChecked()
+        assert not window.demo_bot_running
+        assert window.demo_execution_worker is None
     finally:
         window.close()
         app.processEvents()

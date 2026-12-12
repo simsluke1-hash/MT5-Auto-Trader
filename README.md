@@ -1,25 +1,47 @@
-# MT5 Auto Trader 1.5.0
+# MT5 Auto Trader 1.6.0 — DEMO Automated Execution
 
-Native Windows cTrader demo research terminal. Automated order submission remains disabled.
+A Windows desktop cTrader trading terminal. This release introduces an explicit, safety-gated automated execution path for **DEMO accounts only**.
 
-## Dashboard OHLC history
+## Build on GitHub
+1. Upload the *contents* of this source archive to the root of `simsluke1-hash/MT5-Auto-Trader` (include `.github`).
+2. Commit to `main`.
+3. Open **Actions → Build MT5 Auto Trader → Run workflow**.
+4. Enter version `1.6.0` and run the workflow.
+5. Download `MT5AutoTrader-Setup.exe` from the resulting GitHub Release.
 
-The Dashboard now renders OHLC candlesticks from the local database, with symbol, timeframe and history-range controls. It merges Dukascopy historical midpoint bars with closed, timestamped cTrader live-mid candles. If two sources have the same candle timestamp, the cTrader bar is preferred for the dashboard merge; the original source remains visible for each candle. Different feeds are not asserted to be identical. Missing bars are not fabricated.
+The workflow runs unit tests, checks application-package imports, builds the Windows app with PyInstaller, creates an Inno Setup installer, and publishes `latest.json` with the installer's SHA-256 digest.
 
-The Dashboard includes per-symbol candle counts and UTC date coverage. Historical data remains local under `%LOCALAPPDATA%\MT5AutoTrader`; it is not uploaded to GitHub.
+## First run
+1. Install the generated Windows installer over the existing installation. User data is stored outside the installation directory under `%LOCALAPPDATA%\MT5AutoTrader`.
+2. Connect cTrader. Re-authorise through the browser and grant the **trading** scope; the previous read-only token is not sufficient.
+3. Confirm that the displayed account is the intended **DEMO** account and that its ID and balance match the £1,000 demo account.
+4. Install/run Ollama locally and select an installed model.
+5. Populate at least 1,000 M5 candles for each of XAUUSD, EURUSD, GBPUSD and USDJPY in the local historical database.
+6. In Demo Trading, run **Safety Preflight**. It is read-only and does not submit orders.
+7. Only if preflight passes, tick the DEMO consent box and use **Start Demo Bot**. A second confirmation dialog displays account ID, balance and risk limits. Check these carefully before confirming.
 
-## Local AI and dynamic advisory risk
+## What the demo bot does
+- Monitors XAUUSD, EURUSD, GBPUSD and USDJPY.
+- Evaluates each newly completed and fresh cTrader M5 candle.
+- Uses an EMA20/EMA50 trend filter and RSI14 signal bands. ATR14 is used to calculate a 1.5 ATR stop; take-profit is set at 2R.
+- Requests a local Ollama risk assessment. Ollama may only reduce the risk ceiling; it cannot increase it or choose order direction.
+- Calculates size from account balance, stop distance, quote-to-deposit conversion and broker volume constraints; asks cTrader for expected margin.
+- Sends a single DEMO market order, reconciles the broker fill, applies broker-side SL/TP separately, and verifies both protections.
+- Runs a daily equity-loss monitor and blocks duplicate/ambiguous order resubmissions.
 
-Ollama runs locally at `127.0.0.1:11434`. The AI & Ollama page has an opt-in automatic risk-monitoring toggle. When enabled, it requests a new local Ollama risk assessment only after a newly completed, timestamped cTrader candle closes for the currently selected symbol/timeframe. It does not repeatedly call the model while markets are closed or while no new candle is received.
+## Hard safety limits
+- DEMO API endpoint only. No LIVE-account order path is included.
+- New entries require OAuth `trading` permission, `FULL_ACCESS`, a non-limited-risk account, valid broker metadata and passed preflight.
+- Risk ceiling is 0.05%–0.25% per trade. Ollama can reduce it only.
+- Daily equity-loss stop is 0.1%–1.0% (default 1.0%). Maximum one open account position and eight entry attempts per UTC day; lower trade limit can be selected.
+- At least 1,000 saved M5 candles are required for each of the four instruments.
+- No martingale, grid, averaging down, stale-price entries or automatic retry after ambiguous order submission.
+- Existing account positions or pending orders block preflight.
+- A closed market does not cause a trade. The bot waits for fresh subsequent cTrader market updates and a new completed M5 candle.
 
-The AI multiplier is clamped to 0..1 and multiplies the user-selected maximum-risk ceiling. Risk reductions apply immediately; recovery increases by at most 0.15 multiplier per completed candle. Poor data, invalid output, or stale assessments set effective advisory risk to zero. The user ceiling remains absolute. Automatic mode resets to OFF on application restart and requires explicit opt-in each session.
+## Important limitations
+This is an experimental DEMO execution build, not a profitable or production-proven trading system. It has not yet been validated against the user's actual cTrader account in this development environment. The full Windows GUI smoke test runs in GitHub Actions; an actual demo order, position protection and emergency-close cycle must still be observed on the user's account.
 
-**Important:** this build has read-only cTrader account/market-data permission. The dynamic risk factor updates the application's advisory runtime state and displays it on the dashboard; it does not submit, amend or close trades or change an actual broker position size. Supervised model training, transaction-cost-aware backtesting and out-of-sample validation are still required before any risk output could be trusted for execution.
+Ollama performs local risk inference; it is not a trained predictive trading model. Local monitoring requires the application and PC to remain running. Broker-side SL/TP remain at cTrader if the app closes, but the local daily-loss monitor stops. The trade ledger does not yet import complete realised deal P/L from broker deal history.
 
-## Historical data source
-
-Historical research data is sourced independently from Dukascopy through `dukascopy-downloader` 1.1.0. BID/ASK source archives are stored locally and midpoint OHLC candles are imported to SQLite. Dukascopy prices are not an exact replay of cTrader broker execution prices, spreads, contract specifications or fills.
-
-## Build
-
-GitHub Actions workflow: `.github/workflows/windows-release.yml`.
+See `BUILD_STATUS.md` for exact implementation and validation details.

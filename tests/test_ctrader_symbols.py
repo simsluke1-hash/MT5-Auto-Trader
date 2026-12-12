@@ -17,5 +17,5 @@ if __name__ == "__main__":
 def test_connector_tracks_first_spot_snapshot_separately_from_following_updates():
     from pathlib import Path
     source = (Path(__file__).parents[1] / "connectors" / "ctrader.py").read_text(encoding="utf-8")
-    assert 'initial_snapshot = name not in self._seen_spot_symbols' in source
+    assert 'initial_snapshot = symbol_id not in self._seen_spot_symbols' in source
     assert 'quote["event_kind"] = "initial_snapshot" if initial_snapshot else "market_update"' in source
