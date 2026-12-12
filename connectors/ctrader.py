@@ -25,6 +25,39 @@ def decode_trendbar(bar, digits=5):
         "source": "cTrader DEMO historical OHLC",
     }
 
+
+def unwrap_trendbar_response(response, expected_type, protobuf_extract):
+    """Unwrap the OpenApiPy ProtoMessage envelope into its typed payload.
+
+    OpenApiPy's Client.send Deferred callback supplies the transport
+    ProtoMessage. The payload-specific protobuf object is obtained with
+    Protobuf.extract(), as in the SDK's general message callback.
+    """
+    decoded = response
+    if not isinstance(decoded, expected_type):
+        try:
+            decoded = protobuf_extract(response)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not decode cTrader historical response ({type(response).__name__}): {exc}"
+            ) from exc
+
+    if isinstance(decoded, expected_type):
+        return decoded
+
+    # Surface an actual cTrader API error with its useful details instead of
+    # reporting only the generic ProtoMessage envelope class.
+    error_code = getattr(decoded, "errorCode", None)
+    description = getattr(decoded, "description", None)
+    if error_code or description:
+        detail = ": ".join(str(x) for x in (error_code, description) if x)
+        raise RuntimeError(f"cTrader rejected historical-data request: {detail}")
+
+    raise RuntimeError(
+        f"Unexpected cTrader history payload after decoding: {type(decoded).__name__}; "
+        f"expected {expected_type.__name__}."
+    )
+
 REDIRECT_URI = "http://127.0.0.1:8765/callback"
 TOKEN_URL = "https://openapi.ctrader.com/apps/token"
 AUTHORIZE_URL = "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
@@ -302,12 +335,16 @@ class DemoApiSession:
 
                 def _success(response):
                     try:
-                        if not isinstance(response, self._trendbar_response_type):
-                            raise RuntimeError(f"Unexpected cTrader history response: {type(response).__name__}")
+                        # Client.send() resolves with the transport ProtoMessage
+                        # envelope, not the typed payload. Decode it before
+                        # checking for ProtoOAGetTrendbarsRes.
+                        decoded = unwrap_trendbar_response(
+                            response, self._trendbar_response_type, Protobuf.extract
+                        )
                         digits = self.symbol_digits.get(symbol, 5)
-                        bars = [decode_trendbar(bar, digits) for bar in response.trendbar]
+                        bars = [decode_trendbar(bar, digits) for bar in decoded.trendbar]
                         bars.sort(key=lambda item: item["time_ms"])
-                        future.set_result({"bars": bars, "has_more": bool(getattr(response, "hasMore", False))})
+                        future.set_result({"bars": bars, "has_more": bool(getattr(decoded, "hasMore", False))})
                     except Exception as exc:
                         if not future.done(): future.set_exception(exc)
                     return response

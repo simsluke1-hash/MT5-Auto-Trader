@@ -35,7 +35,7 @@ def test_candles_are_persisted_and_duplicate_timestamps_replace(tmp_path):
     rows = store.load_candles("EURUSD", "M5", 100)
     assert len(rows) == 2
     assert rows[-1]["close"] == 1.3
-    assert store.candle_stats("EURUSD", "M5")[0][2] == 2
+    assert store.candle_stats("EURUSD", "M5")[0][3] == 2
 
 
 def test_history_job_can_store_and_resume_cursor(tmp_path):
@@ -44,3 +44,14 @@ def test_history_job_can_store_and_resume_cursor(tmp_path):
     assert store.get_history_job("XAUUSD", "M1") == (100, 900, 500)
     store.clear_history_job("XAUUSD", "M1")
     assert store.get_history_job("XAUUSD", "M1") is None
+
+
+def test_candle_sources_do_not_overwrite_each_other(tmp_path):
+    store = Store(tmp_path / "sources.sqlite")
+    base = {"time_ms": 1000, "open": 1.0, "high": 1.2, "low": 0.9, "close": 1.1, "volume": 10}
+    store.save_candles("EURUSD", "M5", [{**base, "source": "cTrader"}])
+    store.save_candles("EURUSD", "M5", [{**base, "close": 1.15, "source": "Dukascopy MID (BID/ASK)"}])
+    assert len(store.candle_stats("EURUSD", "M5")) == 2
+    rows = store.load_candles("EURUSD", "M5", 10)
+    assert rows[-1]["source"] == "Dukascopy MID (BID/ASK)"
+    assert rows[-1]["close"] == 1.15

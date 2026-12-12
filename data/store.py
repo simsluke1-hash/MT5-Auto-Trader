@@ -25,7 +25,25 @@ class Store:
                 symbol TEXT NOT NULL, timeframe TEXT NOT NULL, open_time_ms INTEGER NOT NULL,
                 open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
                 volume INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'cTrader',
-                PRIMARY KEY(symbol, timeframe, open_time_ms))""")
+                PRIMARY KEY(symbol, timeframe, open_time_ms, source))""")
+            # Older releases keyed candles only by symbol/timeframe/time. Migrate
+            # that table so independent providers can coexist without silently
+            # overwriting one another's history.
+            candle_info = db.execute("PRAGMA table_info(candles)").fetchall()
+            candle_pk = {row[1] for row in candle_info if int(row[5]) > 0}
+            if "source" not in candle_pk:
+                db.execute("DROP INDEX IF EXISTS idx_candles_symbol_tf_time")
+                db.execute("ALTER TABLE candles RENAME TO candles_legacy_source_key")
+                db.execute("""CREATE TABLE candles (
+                    symbol TEXT NOT NULL, timeframe TEXT NOT NULL, open_time_ms INTEGER NOT NULL,
+                    open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
+                    volume INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'cTrader',
+                    PRIMARY KEY(symbol, timeframe, open_time_ms, source))""")
+                db.execute("""INSERT OR IGNORE INTO candles
+                    (symbol,timeframe,open_time_ms,open,high,low,close,volume,source)
+                    SELECT symbol,timeframe,open_time_ms,open,high,low,close,volume,source
+                    FROM candles_legacy_source_key""")
+                db.execute("DROP TABLE candles_legacy_source_key")
             db.execute("CREATE INDEX IF NOT EXISTS idx_candles_symbol_tf_time ON candles(symbol, timeframe, open_time_ms)")
             db.execute("""CREATE TABLE IF NOT EXISTS history_jobs (
                 symbol TEXT NOT NULL, timeframe TEXT NOT NULL, from_ms INTEGER NOT NULL,
@@ -69,7 +87,7 @@ class Store:
         return len(rows)
 
     def candle_stats(self, symbol=None, timeframe=None):
-        sql = "SELECT symbol,timeframe,COUNT(*),MIN(open_time_ms),MAX(open_time_ms) FROM candles"
+        sql = "SELECT symbol,timeframe,source,COUNT(*),MIN(open_time_ms),MAX(open_time_ms) FROM candles"
         clauses, args = [], []
         if symbol:
             clauses.append("symbol=?"); args.append(symbol)
@@ -77,17 +95,26 @@ class Store:
             clauses.append("timeframe=?"); args.append(timeframe)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " GROUP BY symbol,timeframe ORDER BY symbol,timeframe"
+        sql += " GROUP BY symbol,timeframe,source ORDER BY symbol,timeframe,source"
         with self.connect() as db:
             return db.execute(sql, args).fetchall()
 
-    def load_candles(self, symbol, timeframe, limit=1000):
+    def load_candles(self, symbol, timeframe, limit=1000, source=None):
         with self.connect() as db:
-            rows = db.execute("""SELECT open_time_ms,open,high,low,close,volume
-                FROM candles WHERE symbol=? AND timeframe=? ORDER BY open_time_ms DESC LIMIT ?""",
-                (symbol, timeframe, int(limit))).fetchall()
+            if source is None:
+                preferred = db.execute("""SELECT source FROM candles WHERE symbol=? AND timeframe=?
+                    GROUP BY source ORDER BY CASE WHEN source LIKE 'Dukascopy%' THEN 0 ELSE 1 END,
+                    COUNT(*) DESC LIMIT 1""", (symbol, timeframe)).fetchone()
+                source = preferred[0] if preferred else None
+            if source is None:
+                rows = []
+            else:
+                rows = db.execute("""SELECT open_time_ms,open,high,low,close,volume,source
+                    FROM candles WHERE symbol=? AND timeframe=? AND source=?
+                    ORDER BY open_time_ms DESC LIMIT ?""",
+                    (symbol, timeframe, source, int(limit))).fetchall()
         rows.reverse()
-        return [{"time_ms": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5]} for r in rows]
+        return [{"time_ms": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5], "source": r[6]} for r in rows]
 
     def get_history_job(self, symbol, timeframe):
         with self.connect() as db:

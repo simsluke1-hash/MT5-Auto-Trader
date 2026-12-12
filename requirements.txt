@@ -3,3 +3,4 @@ pandas>=2.2,<4
 numpy>=1.26,<3
 ctrader-open-api>=0.9.2
 keyring>=25.0
+dukascopy-downloader==1.1.0

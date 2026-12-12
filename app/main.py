@@ -19,11 +19,12 @@ from app.update import check_for_update, download_and_launch_update
 from app.market_state import quote_age_label, market_feed_label
 from engine.backtest import run_backtest
 from engine.risk import RiskSettings, adaptive_risk_pct
-from app.historical_worker import HistoricalDownloadWorker, SUPPORTED_TIMEFRAMES
+from data.history_config import SUPPORTED_TIMEFRAMES
+from app.dukascopy_worker import DukascopyHistoryWorker
 from app.ollama_worker import OllamaWorker
 
 APP_TITLE = "MT5 Auto Trader"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.2"
 WATCHLIST = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")
 
 DARK_STYLE = r"""
@@ -418,7 +419,9 @@ class MainWindow(QMainWindow):
 
     def data_centre_tab(self):
         w=QWidget(); l=QVBoxLayout(w); l.setContentsMargins(2,2,8,12); l.setSpacing(13)
-        intro,il=self._section("HISTORICAL DATA CENTRE","Download real cTrader OHLC trendbars into the local SQLite database. Downloads are throttled, resumable and deduplicate timestamps.")
+        intro,il=self._section("HISTORICAL DATA CENTRE","Historical research candles are sourced independently from Dukascopy. cTrader remains your demo account and live-price connection.")
+        source_note=QLabel("SOURCE: DUKASCOPY PUBLIC HISTORICAL FEED  •  BID + ASK ARCHIVE  •  MIDPOINT OHLC IMPORTED FOR CHARTS / AI  •  UTC")
+        source_note.setObjectName("accent"); source_note.setWordWrap(True); il.addWidget(source_note)
         form=QFormLayout()
         self.history_symbol=QComboBox(); self.history_symbol.addItems([*WATCHLIST,"All four instruments"])
         self.history_timeframe=QComboBox(); self.history_timeframe.addItems(list(SUPPORTED_TIMEFRAMES)); self.history_timeframe.setCurrentText("M5")
@@ -426,18 +429,18 @@ class MainWindow(QMainWindow):
         form.addRow("Instrument",self.history_symbol); form.addRow("Timeframe",self.history_timeframe); form.addRow("History target",self.history_years)
         il.addLayout(form)
         buttons=QHBoxLayout()
-        self.history_start_btn=QPushButton("Download / resume history"); self.history_start_btn.setObjectName("primary"); self.history_start_btn.clicked.connect(self.start_history_download); self.history_start_btn.setEnabled(False)
+        self.history_start_btn=QPushButton("Download / resume history"); self.history_start_btn.setObjectName("primary"); self.history_start_btn.clicked.connect(self.start_history_download); self.history_start_btn.setEnabled(True)
         self.history_cancel_btn=QPushButton("Pause download"); self.history_cancel_btn.clicked.connect(self.cancel_history_download); self.history_cancel_btn.setEnabled(False)
         refresh=QPushButton("Refresh local coverage"); refresh.clicked.connect(self.refresh_history_coverage)
         buttons.addWidget(self.history_start_btn); buttons.addWidget(self.history_cancel_btn); buttons.addWidget(refresh); il.addLayout(buttons)
         self.history_progress=QProgressBar(); self.history_progress.setRange(0,100); self.history_progress.setValue(0); self.history_progress.setFormat("Idle"); il.addWidget(self.history_progress)
-        self.history_status=QLabel("Connect your cTrader demo account to enable historical downloads.")
+        self.history_status=QLabel("Ready. Historical downloads do not require a cTrader login.")
         self.history_status.setObjectName("muted"); self.history_status.setWordWrap(True); il.addWidget(self.history_status)
-        note=QLabel("cTrader historical requests are limited to five per second. M1/M5 data over five years can take a long time and consume substantial disk space. Actual history depth depends on the broker's cTrader backend; the app records the dates and count it really receives.")
+        note=QLabel("Dukascopy has published M1 history for these instruments back to May 2003. M5/M15/H4 are resampled from stored source candles. Five-year coverage is the target, not a guarantee; actual rows are counted and gaps are not fabricated. The feed is independent of your broker and can differ from cTrader execution prices/spreads.")
         note.setObjectName("warning"); note.setWordWrap(True); il.addWidget(note); l.addWidget(intro)
 
-        coverage,cl=self._section("LOCAL OHLC COVERAGE","Stored bars are local to this PC and are not uploaded to GitHub. Repeating a download safely replaces duplicate candle timestamps.")
-        self.history_table=QTableWidget(0,5); self.history_table.setHorizontalHeaderLabels(["SYMBOL","TIMEFRAME","CANDLES","FIRST BAR (UTC)","LAST BAR (UTC)"])
+        coverage,cl=self._section("LOCAL OHLC COVERAGE","Historical data and its BID/ASK Parquet source archive stay on this PC. They are not uploaded to GitHub.")
+        self.history_table=QTableWidget(0,6); self.history_table.setHorizontalHeaderLabels(["SYMBOL","TIMEFRAME","SOURCE","CANDLES","FIRST BAR (UTC)","LAST BAR (UTC)"])
         self.history_table.verticalHeader().setVisible(False); self.history_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.history_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection); self.history_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.history_table.setMinimumHeight(240)
         cl.addWidget(self.history_table); l.addWidget(coverage,1)
         self.refresh_history_coverage()
@@ -451,38 +454,32 @@ class MainWindow(QMainWindow):
             try:return datetime.fromtimestamp(int(ms)/1000,timezone.utc).strftime("%Y-%m-%d %H:%M")
             except Exception:return "—"
         for row,record in enumerate(rows):
-            symbol,timeframe,count,first,last=record
-            values=[symbol,timeframe,f"{count:,}",date_label(first),date_label(last)]
+            symbol,timeframe,source,count,first,last=record
+            values=[symbol,timeframe,source,f"{count:,}",date_label(first),date_label(last)]
             for col,value in enumerate(values): self.history_table.setItem(row,col,QTableWidgetItem(str(value)))
 
     def start_history_download(self):
         if self.history_worker and self.history_worker.isRunning():
             QMessageBox.information(self,"Download running","A historical download is already running."); return
-        if not self.ctrader_session or not self.connected or not getattr(self.ctrader_session,"symbols",{}):
-            QMessageBox.warning(self,"cTrader not ready","Connect your demo account and wait until the watchlist symbols have loaded."); return
         choice=self.history_symbol.currentText()
-        requested=list(WATCHLIST) if choice=="All four instruments" else [choice]
-        missing=[symbol for symbol in requested if symbol not in self.ctrader_session.symbols]
-        symbols=[symbol for symbol in requested if symbol in self.ctrader_session.symbols]
-        if missing:
-            QMessageBox.warning(self,"Symbols unavailable","These instruments are not available in this cTrader demo account: "+", ".join(missing))
-        if not symbols:
-            return
+        symbols=list(WATCHLIST) if choice=="All four instruments" else [choice]
         timeframe=self.history_timeframe.currentText()
         years=self.history_years.currentIndex()+1
-        answer=QMessageBox.question(self,"Download historical OHLC data",
+        base_hint={"M1":"M1","M5":"M1 → M5","M15":"M1 → M15","H1":"H1","H4":"H1 → H4","D1":"D1"}.get(timeframe,timeframe)
+        answer=QMessageBox.question(self,"Download independent historical OHLC data",
             f"Download up to {years} year(s) of {timeframe} candles for {', '.join(symbols)}?\n\n"
-            "The broker may have less history available. The app will save received bars locally, obey cTrader's historical request limit, and keep a resume point if paused.",
+            f"Source: Dukascopy independent historical feed ({base_hint}). The downloader keeps resumable BID and ASK source files locally, then imports midpoint candles for charts and AI.\n\n"
+            "These historical prices are not your broker's exact execution feed. No orders will be placed.",
             QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)
         if answer!=QMessageBox.StandardButton.Yes:return
-        self.history_worker=HistoricalDownloadWorker(self.ctrader_session,self.store,symbols,timeframe,years,self)
+        self.history_worker=DukascopyHistoryWorker(self.store,symbols,timeframe,years,self)
         self.history_worker.progress.connect(self.on_history_progress)
         self.history_worker.completed.connect(self.on_history_completed)
         self.history_worker.failed.connect(self.on_history_failed)
         self.history_worker.finished.connect(lambda:self.history_cancel_btn.setEnabled(False))
         self.history_start_btn.setEnabled(False); self.history_cancel_btn.setEnabled(True)
-        self.history_progress.setRange(0,0); self.history_progress.setFormat("Downloading historical candles…")
-        self.history_status.setText("Starting the authenticated cTrader historical-data request…")
+        self.history_progress.setRange(0,0); self.history_progress.setFormat("Downloading Dukascopy history…")
+        self.history_status.setText("Connecting to the independent historical-data feed…")
         self.history_worker.start()
 
     def cancel_history_download(self):
@@ -491,18 +488,26 @@ class MainWindow(QMainWindow):
             self.history_cancel_btn.setEnabled(False)
 
     def on_history_progress(self,message,saved_count,symbol_count):
-        self.history_status.setText(f"{message}. This run has stored {saved_count:,} candle rows.")
+        if symbol_count and symbol_count > 0:
+            self.history_progress.setRange(0, int(symbol_count))
+            self.history_progress.setValue(max(0, min(int(saved_count), int(symbol_count))))
+        self.history_status.setText(message)
 
     def on_history_completed(self,result):
         self.history_progress.setRange(0,100); self.history_progress.setValue(0 if result.get("cancelled") else 100)
-        self.history_progress.setFormat("Paused — can resume" if result.get("cancelled") else "Download pass complete")
-        self.history_start_btn.setEnabled(bool(self.ctrader_session and self.connected))
-        self.history_status.setText(f"Saved {result.get('saved_this_run',0):,} candle rows in this run. Completed: {', '.join(result.get('symbols_completed',[])) or 'none'}. " + ("Resume point saved." if result.get("cancelled") else "Coverage table refreshed."))
+        self.history_progress.setFormat("Paused — resume available" if result.get("cancelled") else "Download pass complete")
+        self.history_start_btn.setEnabled(True)
+        summary=f"Imported {result.get('saved_this_run',0):,} {result.get('source','historical')} candles. Completed: {', '.join(result.get('symbols_completed',[])) or 'none'}."
+        if result.get("cancelled"):
+            summary += " Download paused; run again to resume from completed source chunks."
+        if result.get("warnings"):
+            summary += " Warnings: " + " | ".join(result["warnings"][:3])
+        self.history_status.setText(summary)
         self.refresh_history_coverage(); self.log("INFO","HISTORY",self.history_status.text())
 
     def on_history_failed(self,message):
         self.history_progress.setRange(0,100); self.history_progress.setValue(0); self.history_progress.setFormat("Download stopped with error")
-        self.history_start_btn.setEnabled(bool(self.ctrader_session and self.connected and getattr(self.ctrader_session,"symbols",{}))); self.history_cancel_btn.setEnabled(False)
+        self.history_start_btn.setEnabled(True); self.history_cancel_btn.setEnabled(False)
         self.history_status.setText("Historical download failed: "+message); self.log("ERROR","HISTORY",message)
 
     def ollama_tab(self):
@@ -682,8 +687,6 @@ class MainWindow(QMainWindow):
     def on_session_ready(self, session):
         self.ctrader_session = session
         self.log("INFO", "BROKER", "Authenticated cTrader demo session is ready for historical read-only requests.")
-        if hasattr(self, "history_start_btn"):
-            self.history_start_btn.setEnabled(bool(getattr(session, "symbols", {})))
 
     def on_broker_status(self,message):
         self.broker_status.setText(message)
@@ -703,8 +706,6 @@ class MainWindow(QMainWindow):
             self.log("ERROR","BROKER",message)
         elif message.startswith(("Spot subscription queued","Live price subscription")):
             self.engine_status.setText("Account authenticated · initial market snapshots requested")
-            if hasattr(self,"history_start_btn") and self.ctrader_session:
-                self.history_start_btn.setEnabled(bool(self.ctrader_session.symbols))
             self.log("INFO","MARKET DATA",message)
         else:self.log("INFO","BROKER",message)
         self.connection_badge.style().unpolish(self.connection_badge); self.connection_badge.style().polish(self.connection_badge)

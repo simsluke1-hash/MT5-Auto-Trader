@@ -27,7 +27,7 @@ class OllamaError(RuntimeError):
 
 def _request_json(path: str, method: str = "GET", payload: dict | None = None, timeout: int = 20):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json", "User-Agent": "MT5-Auto-Trader/1.4.0"}
+    headers = {"Accept": "application/json", "User-Agent": "MT5-Auto-Trader/1.4.2"}
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = Request(BASE_URL + path, data=data, headers=headers, method=method)
@@ -148,7 +148,7 @@ def download_official_installer(destination_dir: Path, progress_callback=None) -
     destination_dir.mkdir(parents=True, exist_ok=True)
     final_path = destination_dir / "OllamaSetup.exe"
     temp_path = final_path.with_suffix(".download")
-    req = Request(OFFICIAL_WINDOWS_INSTALLER, headers={"User-Agent": "MT5-Auto-Trader/1.4.0"})
+    req = Request(OFFICIAL_WINDOWS_INSTALLER, headers={"User-Agent": "MT5-Auto-Trader/1.4.2"})
     total = 0
     try:
         with urlopen(req, timeout=60) as response, temp_path.open("wb") as output:
