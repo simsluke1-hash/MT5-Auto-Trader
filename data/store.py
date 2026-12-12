@@ -21,6 +21,20 @@ class Store:
             db.execute("CREATE TABLE IF NOT EXISTS backtests (id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP, symbol TEXT, timeframe TEXT, file_name TEXT, trades INTEGER, win_rate REAL, net_pnl REAL, max_drawdown REAL, profit_factor REAL)")
             db.execute("CREATE TABLE IF NOT EXISTS quotes (id INTEGER PRIMARY KEY, received_at TEXT NOT NULL, symbol TEXT NOT NULL, bid REAL, ask REAL, mid REAL)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_quotes_symbol_time ON quotes(symbol, received_at)")
+            db.execute("""CREATE TABLE IF NOT EXISTS candles (
+                symbol TEXT NOT NULL, timeframe TEXT NOT NULL, open_time_ms INTEGER NOT NULL,
+                open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
+                volume INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'cTrader',
+                PRIMARY KEY(symbol, timeframe, open_time_ms))""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_candles_symbol_tf_time ON candles(symbol, timeframe, open_time_ms)")
+            db.execute("""CREATE TABLE IF NOT EXISTS history_jobs (
+                symbol TEXT NOT NULL, timeframe TEXT NOT NULL, from_ms INTEGER NOT NULL,
+                to_ms INTEGER NOT NULL, next_to_ms INTEGER NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(symbol, timeframe))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS ai_assessments (
+                id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP, model TEXT NOT NULL,
+                symbol TEXT NOT NULL, timeframe TEXT NOT NULL, risk_multiplier REAL NOT NULL,
+                market_regime TEXT NOT NULL, risk_note TEXT NOT NULL, features_json TEXT NOT NULL)""")
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
     def log(self, level, category, message):
@@ -40,3 +54,67 @@ class Store:
     def latest_quote(self, symbol):
         with self.connect() as db:
             return db.execute("SELECT received_at,bid,ask FROM quotes WHERE symbol=? ORDER BY id DESC LIMIT 1", (symbol,)).fetchone()
+
+    def save_candles(self, symbol, timeframe, candles):
+        """Idempotently store cTrader OHLC candles; duplicate timestamps are replaced."""
+        rows = [(symbol, timeframe, int(c["time_ms"]), float(c["open"]), float(c["high"]),
+                 float(c["low"]), float(c["close"]), int(c.get("volume", 0)), c.get("source", "cTrader"))
+                for c in candles]
+        if not rows:
+            return 0
+        with self.connect() as db:
+            db.executemany("""INSERT OR REPLACE INTO candles
+                (symbol,timeframe,open_time_ms,open,high,low,close,volume,source)
+                VALUES(?,?,?,?,?,?,?,?,?)""", rows)
+        return len(rows)
+
+    def candle_stats(self, symbol=None, timeframe=None):
+        sql = "SELECT symbol,timeframe,COUNT(*),MIN(open_time_ms),MAX(open_time_ms) FROM candles"
+        clauses, args = [], []
+        if symbol:
+            clauses.append("symbol=?"); args.append(symbol)
+        if timeframe:
+            clauses.append("timeframe=?"); args.append(timeframe)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " GROUP BY symbol,timeframe ORDER BY symbol,timeframe"
+        with self.connect() as db:
+            return db.execute(sql, args).fetchall()
+
+    def load_candles(self, symbol, timeframe, limit=1000):
+        with self.connect() as db:
+            rows = db.execute("""SELECT open_time_ms,open,high,low,close,volume
+                FROM candles WHERE symbol=? AND timeframe=? ORDER BY open_time_ms DESC LIMIT ?""",
+                (symbol, timeframe, int(limit))).fetchall()
+        rows.reverse()
+        return [{"time_ms": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5]} for r in rows]
+
+    def get_history_job(self, symbol, timeframe):
+        with self.connect() as db:
+            return db.execute("SELECT from_ms,to_ms,next_to_ms FROM history_jobs WHERE symbol=? AND timeframe=?",
+                              (symbol, timeframe)).fetchone()
+
+    def save_history_job(self, symbol, timeframe, from_ms, to_ms, next_to_ms):
+        with self.connect() as db:
+            db.execute("""INSERT OR REPLACE INTO history_jobs(symbol,timeframe,from_ms,to_ms,next_to_ms,updated_at)
+                VALUES(?,?,?,?,?,CURRENT_TIMESTAMP)""", (symbol,timeframe,int(from_ms),int(to_ms),int(next_to_ms)))
+
+    def clear_history_job(self, symbol, timeframe):
+        with self.connect() as db:
+            db.execute("DELETE FROM history_jobs WHERE symbol=? AND timeframe=?", (symbol,timeframe))
+
+    def save_ai_assessment(self, model, symbol, timeframe, result, features):
+        import json
+        with self.connect() as db:
+            db.execute("""INSERT INTO ai_assessments(model,symbol,timeframe,risk_multiplier,market_regime,risk_note,features_json)
+                VALUES(?,?,?,?,?,?,?)""", (model,symbol,timeframe,float(result["risk_multiplier"]),
+                str(result["market_regime"]),str(result["risk_note"]),json.dumps(features,sort_keys=True)))
+
+    def latest_ai_assessment(self, symbol=None):
+        sql = "SELECT created_at,model,symbol,timeframe,risk_multiplier,market_regime,risk_note FROM ai_assessments"
+        args = []
+        if symbol:
+            sql += " WHERE symbol=?"; args.append(symbol)
+        sql += " ORDER BY id DESC LIMIT 1"
+        with self.connect() as db:
+            return db.execute(sql,args).fetchone()

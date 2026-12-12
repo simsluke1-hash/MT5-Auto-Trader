@@ -8,7 +8,22 @@ import threading
 import urllib.parse
 import urllib.request
 import json
+from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+def decode_trendbar(bar, digits=5):
+    """Decode cTrader's relative-price OHLC representation into real prices."""
+    low_raw = int(bar.low)
+    return {
+        "time_ms": int(bar.utcTimestampInMinutes) * 60_000,
+        "open": round((low_raw + int(bar.deltaOpen)) / 100000.0, int(digits)),
+        "high": round((low_raw + int(bar.deltaHigh)) / 100000.0, int(digits)),
+        "low": round(low_raw / 100000.0, int(digits)),
+        "close": round((low_raw + int(bar.deltaClose)) / 100000.0, int(digits)),
+        "volume": int(getattr(bar, "volume", 0)),
+        "source": "cTrader DEMO historical OHLC",
+    }
 
 REDIRECT_URI = "http://127.0.0.1:8765/callback"
 TOKEN_URL = "https://openapi.ctrader.com/apps/token"
@@ -79,6 +94,10 @@ class DemoApiSession:
         self.symbols = {}
         self.latest = {}
         self._seen_spot_symbols = set()
+        self.symbol_digits = {}
+        self._client = None
+        self._reactor = None
+        self._trendbar_period_enum = None
 
     @staticmethod
     def _normalise_symbol(name):
@@ -98,11 +117,18 @@ class DemoApiSession:
                 ProtoOAAccountAuthReq, ProtoOAAccountAuthRes, ProtoOAErrorRes,
                 ProtoOASymbolsListReq, ProtoOASymbolsListRes,
                 ProtoOASubscribeSpotsReq, ProtoOASpotEvent,
+                ProtoOAGetTrendbarsReq, ProtoOAGetTrendbarsRes,
             )
+            from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOATrendbarPeriod
             from twisted.internet import reactor
 
+            self._trendbar_period_enum = ProtoOATrendbarPeriod
             client = Client(EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
             state = {"account_id": None}
+            self._client = client
+            self._reactor = reactor
+            self._trendbar_request_type = ProtoOAGetTrendbarsReq
+            self._trendbar_response_type = ProtoOAGetTrendbarsRes
 
             def on_error(stage):
                 def _report(failure):
@@ -192,6 +218,7 @@ class DemoApiSession:
                         key = self._normalise_symbol(symbol.symbolName)
                         if key in wanted and getattr(symbol, "enabled", True):
                             found[key] = int(symbol.symbolId)
+                            self.symbol_digits[key] = int(getattr(symbol, "digits", 5))
                     self.symbols = found
                     missing = sorted(wanted - set(found))
                     if not found:
@@ -239,3 +266,64 @@ class DemoApiSession:
                 reactor.run(installSignalHandlers=False)
         except Exception as exc:
             self.status("ERROR starting cTrader API session: " + str(exc))
+
+
+    def request_trendbars(self, symbol: str, period: str, from_ms: int, to_ms: int, count: int = 1000) -> Future:
+        """Request a single historical OHLC page on the existing cTrader reactor.
+
+        The returned Future completes with decoded, chronological candles. This
+        reuses the already authenticated DEMO session; no new TCP reactor is
+        started and no order/trading permission is required.
+        """
+        future = Future()
+        if period not in {"M1", "M5", "M15", "H1", "H4", "D1"}:
+            future.set_exception(ValueError(f"Unsupported history timeframe: {period}"))
+            return future
+        if int(from_ms) < 0 or int(to_ms) <= int(from_ms):
+            future.set_exception(ValueError("Historical request timestamps are invalid."))
+            return future
+        if not self._reactor or not self._client or not self.account_id:
+            future.set_exception(RuntimeError("The cTrader demo session is not ready for historical requests."))
+            return future
+
+        def _send():
+            try:
+                symbol_id = self.symbols.get(symbol)
+                if not symbol_id:
+                    raise RuntimeError(f"Symbol {symbol} is not available in the authenticated cTrader account.")
+                request = self._trendbar_request_type()
+                request.ctidTraderAccountId = int(self.account_id)
+                request.symbolId = int(symbol_id)
+                request.period = self._trendbar_period_enum.Value(period)
+                request.fromTimestamp = int(from_ms)
+                request.toTimestamp = int(to_ms)
+                request.count = max(1, min(int(count), 1000))
+                deferred = self._client.send(request, responseTimeoutInSeconds=45)
+
+                def _success(response):
+                    try:
+                        if not isinstance(response, self._trendbar_response_type):
+                            raise RuntimeError(f"Unexpected cTrader history response: {type(response).__name__}")
+                        digits = self.symbol_digits.get(symbol, 5)
+                        bars = [decode_trendbar(bar, digits) for bar in response.trendbar]
+                        bars.sort(key=lambda item: item["time_ms"])
+                        future.set_result({"bars": bars, "has_more": bool(getattr(response, "hasMore", False))})
+                    except Exception as exc:
+                        if not future.done(): future.set_exception(exc)
+                    return response
+
+                def _failure(failure):
+                    try: detail = failure.getErrorMessage()
+                    except Exception: detail = str(failure)
+                    if not future.done(): future.set_exception(RuntimeError(detail))
+                    return None
+
+                deferred.addCallbacks(_success, _failure)
+            except Exception as exc:
+                if not future.done(): future.set_exception(exc)
+
+        try:
+            self._reactor.callFromThread(_send)
+        except Exception as exc:
+            if not future.done(): future.set_exception(exc)
+        return future

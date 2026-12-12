@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton, QFrame, QFileDialog, QMessageBox, QDoubleSpinBox, QSpinBox,
     QComboBox, QPlainTextEdit, QFormLayout, QSlider, QLineEdit, QGridLayout,
     QScrollArea, QStackedWidget, QTableWidget, QTableWidgetItem, QHeaderView,
-    QSizePolicy, QSpacerItem
+    QSizePolicy, QSpacerItem, QProgressBar
 )
 from PySide6.QtGui import QDesktopServices, QPainter, QColor, QPen, QFont, QBrush, QPixmap, QIcon
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
@@ -19,9 +19,11 @@ from app.update import check_for_update, download_and_launch_update
 from app.market_state import quote_age_label, market_feed_label
 from engine.backtest import run_backtest
 from engine.risk import RiskSettings, adaptive_risk_pct
+from app.historical_worker import HistoricalDownloadWorker, SUPPORTED_TIMEFRAMES
+from app.ollama_worker import OllamaWorker
 
 APP_TITLE = "MT5 Auto Trader"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 WATCHLIST = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")
 
 DARK_STYLE = r"""
@@ -66,7 +68,7 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
 """
 
 class BrokerConnectWorker(QObject):
-    status = Signal(str); authorize = Signal(str); finished = Signal(); quote = Signal(dict)
+    status = Signal(str); authorize = Signal(str); finished = Signal(); quote = Signal(dict); session_ready = Signal(object)
     def __init__(self, client_id, client_secret):
         super().__init__(); self.client_id=client_id; self.client_secret=client_secret
     def run(self):
@@ -82,6 +84,7 @@ class BrokerConnectWorker(QObject):
                 keyring.set_password("MT5AutoTrader","ctrader_refresh_token",token["refreshToken"])
             self.status.emit("Token stored securely. Connecting to cTrader demo…")
             self.session=DemoApiSession(self.client_id,self.client_secret,token["accessToken"],self.status.emit,self.quote.emit)
+            self.session_ready.emit(self.session)
             self.session.start()
         except Exception as exc: self.status.emit("CONNECTION FAILED: " + str(exc))
         self.finished.emit()
@@ -116,6 +119,8 @@ class MainWindow(QMainWindow):
         self.last_quote_persist={}; self.last_quote_log={}; self.last_quote_received={}; self.last_market_update_received={}; self.latest_quote_stamp={}
         self.quote_meta={}; self.account_id=None
         self.chart_symbol="XAUUSD"; self.connected=False; self.account_id=None; self.nav_buttons=[]
+        self.ctrader_session=None; self.history_worker=None; self.ollama_worker=None
+        self.ollama_connected=False; self.ollama_models=[]; self.ollama_version="Not detected"
         self.setStyleSheet(DARK_STYLE)
         self._build_shell()
         self._build_pages()
@@ -140,7 +145,7 @@ class MainWindow(QMainWindow):
         ver=QLabel(f"PROFESSIONAL TERMINAL  •  v{APP_VERSION}"); ver.setObjectName("muted"); ver.setStyleSheet("font-size:8pt;letter-spacing:.6px"); sl.addWidget(ver)
         sl.addSpacing(20)
         self.stack=QStackedWidget()
-        nav_items=[("⌂","Dashboard"),("⌁","Markets"),("⇄","cTrader connection"),("◈","Risk & settings"),("▤","Backtesting"),("◷","Activity log")]
+        nav_items=[("⌂","Dashboard"),("⌁","Markets"),("⇄","cTrader connection"),("▦","Data Centre"),("✧","AI & Ollama"),("◈","Risk & settings"),("▤","Backtesting"),("◷","Activity log")]
         for idx,(icon,label) in enumerate(nav_items):
             b=QPushButton(f"{icon}    {label}"); b.setObjectName("nav"); b.setMinimumHeight(43); b.setProperty("active",idx==0); b.clicked.connect(lambda checked=False,i=idx:self.navigate(i))
             self.nav_buttons.append(b); sl.addWidget(b)
@@ -174,13 +179,23 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
         for i,b in enumerate(self.nav_buttons):
             b.setProperty("active",i==index); b.style().unpolish(b); b.style().polish(b)
-        titles=[("Dashboard","Account access, market quotes, data freshness and risk controls."),("Markets","Time-stamped quote monitor and saved price history."),("Broker connection","Secure read-only connection to your cTrader demo account."),("Risk & settings","Configure your risk ceiling and research settings."),("Backtesting","Run research backtests on imported historical OHLC data."),("Activity log","Application events, broker messages and diagnostics.")]
+        titles=[("Dashboard","Account access, market quotes, data freshness and risk controls."),
+                ("Markets","Time-stamped quote monitor and saved price history."),
+                ("Broker connection","Secure read-only connection to your cTrader demo account."),
+                ("Historical Data Centre","Download, resume and inspect local OHLC history from cTrader."),
+                ("AI & Ollama","Run a private local model and request bounded risk analysis."),
+                ("Risk & settings","Configure your hard risk ceiling and account protection limits."),
+                ("Backtesting","Run research backtests on imported historical OHLC data."),
+                ("Activity log","Application events, broker messages and diagnostics.")]
         self.page_title.setText(titles[index][0]); self.page_subtitle.setText(titles[index][1])
 
     def _build_pages(self):
         self.dashboard_page=self.dashboard_tab(); self.markets_page=self.markets_tab(); self.broker_page=self.broker_tab()
+        self.data_centre_page=self.data_centre_tab(); self.ollama_page=self.ollama_tab()
         self.settings_page=self.settings_tab(); self.backtest_page=self.backtest_tab(); self.journal_page=self.journal_tab()
-        for page in (self.dashboard_page,self.markets_page,self.broker_page,self.settings_page,self.backtest_page,self.journal_page): self.stack.addWidget(page)
+        for page in (self.dashboard_page,self.markets_page,self.broker_page,self.data_centre_page,
+                     self.ollama_page,self.settings_page,self.backtest_page,self.journal_page):
+            self.stack.addWidget(page)
 
     def _scroll_page(self, content):
         shell=QWidget(); outer=QVBoxLayout(shell); outer.setContentsMargins(0,0,0,0)
@@ -401,6 +416,208 @@ class MainWindow(QMainWindow):
         sl.addWidget(QLabel("The current authorisation scope is accounts-only. Market quotes are read-only. Trading permissions, order submission, modification and closure are not implemented.")); l.addWidget(sec); l.addStretch()
         return self._scroll_page(w)
 
+    def data_centre_tab(self):
+        w=QWidget(); l=QVBoxLayout(w); l.setContentsMargins(2,2,8,12); l.setSpacing(13)
+        intro,il=self._section("HISTORICAL DATA CENTRE","Download real cTrader OHLC trendbars into the local SQLite database. Downloads are throttled, resumable and deduplicate timestamps.")
+        form=QFormLayout()
+        self.history_symbol=QComboBox(); self.history_symbol.addItems([*WATCHLIST,"All four instruments"])
+        self.history_timeframe=QComboBox(); self.history_timeframe.addItems(list(SUPPORTED_TIMEFRAMES)); self.history_timeframe.setCurrentText("M5")
+        self.history_years=QComboBox(); self.history_years.addItems(["1 year","2 years","3 years","4 years","5 years"]); self.history_years.setCurrentIndex(4)
+        form.addRow("Instrument",self.history_symbol); form.addRow("Timeframe",self.history_timeframe); form.addRow("History target",self.history_years)
+        il.addLayout(form)
+        buttons=QHBoxLayout()
+        self.history_start_btn=QPushButton("Download / resume history"); self.history_start_btn.setObjectName("primary"); self.history_start_btn.clicked.connect(self.start_history_download); self.history_start_btn.setEnabled(False)
+        self.history_cancel_btn=QPushButton("Pause download"); self.history_cancel_btn.clicked.connect(self.cancel_history_download); self.history_cancel_btn.setEnabled(False)
+        refresh=QPushButton("Refresh local coverage"); refresh.clicked.connect(self.refresh_history_coverage)
+        buttons.addWidget(self.history_start_btn); buttons.addWidget(self.history_cancel_btn); buttons.addWidget(refresh); il.addLayout(buttons)
+        self.history_progress=QProgressBar(); self.history_progress.setRange(0,100); self.history_progress.setValue(0); self.history_progress.setFormat("Idle"); il.addWidget(self.history_progress)
+        self.history_status=QLabel("Connect your cTrader demo account to enable historical downloads.")
+        self.history_status.setObjectName("muted"); self.history_status.setWordWrap(True); il.addWidget(self.history_status)
+        note=QLabel("cTrader historical requests are limited to five per second. M1/M5 data over five years can take a long time and consume substantial disk space. Actual history depth depends on the broker's cTrader backend; the app records the dates and count it really receives.")
+        note.setObjectName("warning"); note.setWordWrap(True); il.addWidget(note); l.addWidget(intro)
+
+        coverage,cl=self._section("LOCAL OHLC COVERAGE","Stored bars are local to this PC and are not uploaded to GitHub. Repeating a download safely replaces duplicate candle timestamps.")
+        self.history_table=QTableWidget(0,5); self.history_table.setHorizontalHeaderLabels(["SYMBOL","TIMEFRAME","CANDLES","FIRST BAR (UTC)","LAST BAR (UTC)"])
+        self.history_table.verticalHeader().setVisible(False); self.history_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers); self.history_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection); self.history_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.history_table.setMinimumHeight(240)
+        cl.addWidget(self.history_table); l.addWidget(coverage,1)
+        self.refresh_history_coverage()
+        return self._scroll_page(w)
+
+    def refresh_history_coverage(self):
+        if not hasattr(self,"history_table"): return
+        rows=self.store.candle_stats()
+        self.history_table.setRowCount(len(rows))
+        def date_label(ms):
+            try:return datetime.fromtimestamp(int(ms)/1000,timezone.utc).strftime("%Y-%m-%d %H:%M")
+            except Exception:return "—"
+        for row,record in enumerate(rows):
+            symbol,timeframe,count,first,last=record
+            values=[symbol,timeframe,f"{count:,}",date_label(first),date_label(last)]
+            for col,value in enumerate(values): self.history_table.setItem(row,col,QTableWidgetItem(str(value)))
+
+    def start_history_download(self):
+        if self.history_worker and self.history_worker.isRunning():
+            QMessageBox.information(self,"Download running","A historical download is already running."); return
+        if not self.ctrader_session or not self.connected or not getattr(self.ctrader_session,"symbols",{}):
+            QMessageBox.warning(self,"cTrader not ready","Connect your demo account and wait until the watchlist symbols have loaded."); return
+        choice=self.history_symbol.currentText()
+        requested=list(WATCHLIST) if choice=="All four instruments" else [choice]
+        missing=[symbol for symbol in requested if symbol not in self.ctrader_session.symbols]
+        symbols=[symbol for symbol in requested if symbol in self.ctrader_session.symbols]
+        if missing:
+            QMessageBox.warning(self,"Symbols unavailable","These instruments are not available in this cTrader demo account: "+", ".join(missing))
+        if not symbols:
+            return
+        timeframe=self.history_timeframe.currentText()
+        years=self.history_years.currentIndex()+1
+        answer=QMessageBox.question(self,"Download historical OHLC data",
+            f"Download up to {years} year(s) of {timeframe} candles for {', '.join(symbols)}?\n\n"
+            "The broker may have less history available. The app will save received bars locally, obey cTrader's historical request limit, and keep a resume point if paused.",
+            QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)
+        if answer!=QMessageBox.StandardButton.Yes:return
+        self.history_worker=HistoricalDownloadWorker(self.ctrader_session,self.store,symbols,timeframe,years,self)
+        self.history_worker.progress.connect(self.on_history_progress)
+        self.history_worker.completed.connect(self.on_history_completed)
+        self.history_worker.failed.connect(self.on_history_failed)
+        self.history_worker.finished.connect(lambda:self.history_cancel_btn.setEnabled(False))
+        self.history_start_btn.setEnabled(False); self.history_cancel_btn.setEnabled(True)
+        self.history_progress.setRange(0,0); self.history_progress.setFormat("Downloading historical candles…")
+        self.history_status.setText("Starting the authenticated cTrader historical-data request…")
+        self.history_worker.start()
+
+    def cancel_history_download(self):
+        if self.history_worker and self.history_worker.isRunning():
+            self.history_worker.cancel(); self.history_status.setText("Pause requested. Current response will be saved before stopping…")
+            self.history_cancel_btn.setEnabled(False)
+
+    def on_history_progress(self,message,saved_count,symbol_count):
+        self.history_status.setText(f"{message}. This run has stored {saved_count:,} candle rows.")
+
+    def on_history_completed(self,result):
+        self.history_progress.setRange(0,100); self.history_progress.setValue(0 if result.get("cancelled") else 100)
+        self.history_progress.setFormat("Paused — can resume" if result.get("cancelled") else "Download pass complete")
+        self.history_start_btn.setEnabled(bool(self.ctrader_session and self.connected))
+        self.history_status.setText(f"Saved {result.get('saved_this_run',0):,} candle rows in this run. Completed: {', '.join(result.get('symbols_completed',[])) or 'none'}. " + ("Resume point saved." if result.get("cancelled") else "Coverage table refreshed."))
+        self.refresh_history_coverage(); self.log("INFO","HISTORY",self.history_status.text())
+
+    def on_history_failed(self,message):
+        self.history_progress.setRange(0,100); self.history_progress.setValue(0); self.history_progress.setFormat("Download stopped with error")
+        self.history_start_btn.setEnabled(bool(self.ctrader_session and self.connected and getattr(self.ctrader_session,"symbols",{}))); self.history_cancel_btn.setEnabled(False)
+        self.history_status.setText("Historical download failed: "+message); self.log("ERROR","HISTORY",message)
+
+    def ollama_tab(self):
+        w=QWidget(); l=QVBoxLayout(w); l.setContentsMargins(2,2,8,12); l.setSpacing(13)
+        panel,pl=self._section("LOCAL OLLAMA ENGINE","Connects to the Ollama server on this PC only (127.0.0.1:11434). Prompts and historical features are not sent to a cloud AI service.")
+        self.ollama_status_label=QLabel("●  NOT CONNECTED"); self.ollama_status_label.setObjectName("warning"); self.ollama_status_label.setStyleSheet("font-size:15pt;font-weight:750")
+        self.ollama_version_label=QLabel("Installed version: not detected"); self.ollama_version_label.setObjectName("muted")
+        self.ollama_model_count=QLabel("Installed models: not detected"); self.ollama_model_count.setObjectName("muted")
+        pl.addWidget(self.ollama_status_label); pl.addWidget(self.ollama_version_label); pl.addWidget(self.ollama_model_count)
+        top=QHBoxLayout()
+        self.ollama_connect_btn=QPushButton("Connect / refresh Ollama"); self.ollama_connect_btn.setObjectName("primary"); self.ollama_connect_btn.clicked.connect(lambda:self.run_ollama_task("status"))
+        self.ollama_latest_btn=QPushButton("Check latest Ollama version"); self.ollama_latest_btn.clicked.connect(lambda:self.run_ollama_task("latest"))
+        self.ollama_download_btn=QPushButton("Download Ollama installer"); self.ollama_download_btn.clicked.connect(lambda:self.run_ollama_task("download_installer"))
+        top.addWidget(self.ollama_connect_btn); top.addWidget(self.ollama_latest_btn); top.addWidget(self.ollama_download_btn); pl.addLayout(top)
+        model_form=QFormLayout(); self.ollama_model=QComboBox(); self.ollama_model.setEditable(True); self.ollama_model.addItem("qwen3.5:4b"); self.ollama_model.setCurrentText(self.settings.value("ollama_model","qwen3.5:4b"))
+        self.ollama_model.setToolTip("Choose a locally installed model, or type a model tag to download it.")
+        model_form.addRow("Active local model",self.ollama_model); pl.addLayout(model_form)
+        model_buttons=QHBoxLayout()
+        self.ollama_pull_btn=QPushButton("Download selected model"); self.ollama_pull_btn.clicked.connect(self.pull_ollama_model)
+        self.ollama_test_btn=QPushButton("Test local AI"); self.ollama_test_btn.clicked.connect(self.test_ollama_model)
+        model_buttons.addWidget(self.ollama_pull_btn); model_buttons.addWidget(self.ollama_test_btn); pl.addLayout(model_buttons)
+        self.ollama_progress=QProgressBar(); self.ollama_progress.setRange(0,100); self.ollama_progress.setValue(0); self.ollama_progress.setFormat("Idle")
+        self.ollama_log=QPlainTextEdit(); self.ollama_log.setReadOnly(True); self.ollama_log.setMaximumHeight(120); self.ollama_log.setPlaceholderText("Ollama connection, model download and test messages appear here.")
+        pl.addWidget(self.ollama_progress); pl.addWidget(self.ollama_log); l.addWidget(panel)
+
+        risk,rpl=self._section("AI RISK REVIEW","The local model reviews calculated OHLC features and may only reduce your user-selected risk ceiling. It cannot place, amend or close trades.")
+        rf=QFormLayout(); self.ai_symbol=QComboBox(); self.ai_symbol.addItems(WATCHLIST); self.ai_timeframe=QComboBox(); self.ai_timeframe.addItems(list(SUPPORTED_TIMEFRAMES)); self.ai_timeframe.setCurrentText("M5")
+        rf.addRow("Instrument",self.ai_symbol); rf.addRow("Historical timeframe",self.ai_timeframe); rpl.addLayout(rf)
+        self.ai_review_btn=QPushButton("Run AI risk review on saved history"); self.ai_review_btn.setObjectName("primary"); self.ai_review_btn.clicked.connect(self.run_ai_risk_review); rpl.addWidget(self.ai_review_btn)
+        self.ai_risk_result=QLabel("AI risk review not run. Download historical OHLC candles first; at least 60 are required. Fewer than 1,000 candles are treated as limited data and cap the advisory risk multiplier at 0.50.")
+        self.ai_risk_result.setObjectName("muted"); self.ai_risk_result.setWordWrap(True); rpl.addWidget(self.ai_risk_result); l.addWidget(risk)
+        warning=QLabel("Research/advisory only: Ollama is not trained by these candle downloads. It reviews computed multi-horizon market features from up to 20,000 recent local candles. The output is stored for audit, clamped to a 0–1 multiplier and cannot raise your risk ceiling. It is not connected to order execution. A separate supervised ML model, transaction-cost-aware backtests and out-of-sample validation are required before any automated risk control is trusted.")
+        warning.setObjectName("warning"); warning.setWordWrap(True); l.addWidget(warning); l.addStretch()
+        return self._scroll_page(w)
+
+    def run_ollama_task(self,task,model=None,symbol="XAUUSD",timeframe="M5"):
+        if self.ollama_worker and self.ollama_worker.isRunning():
+            QMessageBox.information(self,"AI task running","Wait for the current Ollama operation to finish."); return
+        model=model if model is not None else (self.ollama_model.currentText().strip() if hasattr(self,"ollama_model") else "")
+        self.ollama_worker=OllamaWorker(task,model,store=self.store,symbol=symbol,timeframe=timeframe,
+                                        risk_ceiling=(self.risk_slider.value()*.05 if hasattr(self,"risk_slider") else .25),parent=self)
+        self.ollama_worker.progress.connect(self.on_ollama_progress); self.ollama_worker.succeeded.connect(self.on_ollama_success); self.ollama_worker.failed.connect(self.on_ollama_failed)
+        if hasattr(self,"ollama_progress"):
+            self.ollama_progress.setRange(0,0); self.ollama_progress.setFormat("Working…")
+        self.ollama_worker.start()
+
+    def on_ollama_progress(self,message):
+        if hasattr(self,"ollama_log"): self.ollama_log.appendPlainText(message)
+        if hasattr(self,"ollama_progress"): self.ollama_progress.setFormat(message[:90])
+
+    def on_ollama_success(self,result):
+        if hasattr(self,"ollama_progress"):
+            self.ollama_progress.setRange(0,100); self.ollama_progress.setValue(100); self.ollama_progress.setFormat("Complete")
+        if result.get("connected"):
+            self.ollama_connected=True; self.ollama_version=result.get("version","unknown"); self.ollama_models=result.get("models",[])
+            self.ollama_status_label.setText("●  OLLAMA CONNECTED · LOCAL ONLY"); self.ollama_status_label.setObjectName("positive")
+            self.ollama_version_label.setText("Installed version: "+self.ollama_version)
+            self.ollama_model_count.setText(f"Installed models: {len(self.ollama_models)}")
+            selected=self.ollama_model.currentText().strip()
+            self.ollama_model.clear(); self.ollama_model.addItems(self.ollama_models or ["qwen3.5:4b"]); self.ollama_model.setCurrentText(selected or (self.ollama_models[0] if self.ollama_models else "qwen3.5:4b"))
+            self.ollama_log.appendPlainText(f"Connected to local Ollama v{self.ollama_version}. Models: {', '.join(self.ollama_models) or 'none installed'}")
+            self.log("INFO","OLLAMA",f"Local Ollama connected, version {self.ollama_version}, models={len(self.ollama_models)}")
+        elif result.get("task")=="test":
+            self.ollama_log.appendPlainText("AI test successful: "+result["response"])
+        elif result.get("task")=="download_installer":
+            path=result["path"]; self.ollama_log.appendPlainText("Official installer downloaded: "+path)
+            QMessageBox.information(self,"Ollama installer downloaded",f"The official Ollama Windows installer has been downloaded to:\n{path}\n\nClose Ollama before running the installer. The installer has not been launched automatically.")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
+        elif "risk" in result.get("task", "") or "assessment" in result:
+            assessment=result["assessment"]
+            self.ai_risk_result.setText(
+                f"AI assessment for {result['symbol']} {result['timeframe']}\n"
+                f"Regime: {assessment['market_regime'].replace('_',' ').upper()}  •  Data quality: {assessment['data_quality'].upper()}\n"
+                f"Model risk multiplier: {assessment['risk_multiplier']:.2f}  •  User ceiling: {result['ceiling_pct']:.2f}%  •  Advisory effective risk: {result['effective_risk_pct']:.3f}%\n"
+                f"Reason: {assessment['risk_note']}\n"
+                "Advisory only; it does not control or submit broker orders.")
+            self.log("INFO","AI RISK",self.ai_risk_result.text().replace("\n"," | "))
+        elif "version" in result and "html_url" in result:
+            latest=result["version"]; self.ollama_log.appendPlainText(f"Latest stable Ollama release: {latest}. Release notes: {result['html_url']}")
+            if self.ollama_connected and latest and self.ollama_version != latest:
+                answer=QMessageBox.question(self,"Ollama update available",f"Latest stable Ollama is {latest}; locally installed version is {self.ollama_version}.\n\nDownload the official Windows installer?",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No)
+                if answer==QMessageBox.StandardButton.Yes: self.run_ollama_task("download_installer")
+        elif "model" in result and result.get("status")=="downloaded":
+            self.ollama_log.appendPlainText(f"Model {result['model']} downloaded successfully.")
+            # The worker may still be winding down when this signal is handled.
+            QTimer.singleShot(500, lambda: self.run_ollama_task("status"))
+        else:
+            self.ollama_log.appendPlainText(str(result))
+
+    def on_ollama_failed(self,message):
+        if hasattr(self,"ollama_progress"):
+            self.ollama_progress.setRange(0,100); self.ollama_progress.setValue(0); self.ollama_progress.setFormat("Failed")
+        if hasattr(self,"ollama_log"): self.ollama_log.appendPlainText("ERROR: "+message)
+        if hasattr(self,"ollama_status_label") and not self.ollama_connected:
+            self.ollama_status_label.setText("●  OLLAMA NOT CONNECTED"); self.ollama_status_label.setObjectName("warning")
+        self.log("ERROR","OLLAMA",message)
+
+    def pull_ollama_model(self):
+        model=self.ollama_model.currentText().strip()
+        if not model: QMessageBox.warning(self,"Model required","Enter a model tag such as qwen3.5:4b."); return
+        self.settings.setValue("ollama_model",model); self.run_ollama_task("pull",model)
+
+    def test_ollama_model(self):
+        model=self.ollama_model.currentText().strip()
+        if not model: QMessageBox.warning(self,"Model required","Select or enter an installed model."); return
+        self.run_ollama_task("test",model)
+
+    def run_ai_risk_review(self):
+        model=self.ollama_model.currentText().strip()
+        if not self.ollama_connected:
+            QMessageBox.warning(self,"Ollama unavailable","Connect to the local Ollama server first."); return
+        if not model or model not in self.ollama_models:
+            QMessageBox.warning(self,"Model unavailable","Select a model shown in the installed-model list, or download it first."); return
+        self.run_ollama_task("risk",model,symbol=self.ai_symbol.currentText(),timeframe=self.ai_timeframe.currentText())
+
     def settings_tab(self):
         w=QWidget(); l=QVBoxLayout(w); l.setContentsMargins(2,2,8,12); l.setSpacing(13)
         p,pl=self._section("MARKET CONFIGURATION","Choose which instruments and timeframe you intend to research. These settings do not trigger trades.")
@@ -458,8 +675,15 @@ class MainWindow(QMainWindow):
         self.connect_btn.setEnabled(False); self.broker_status.setText("Preparing secure cTrader authorisation…")
         self.broker_thread=QThread(self); self.broker_worker=BrokerConnectWorker(cid,secret); self.broker_worker.moveToThread(self.broker_thread)
         self.broker_thread.started.connect(self.broker_worker.run); self.broker_worker.status.connect(self.on_broker_status); self.broker_worker.quote.connect(self.on_market_quote)
+        self.broker_worker.session_ready.connect(self.on_session_ready)
         self.broker_worker.authorize.connect(lambda url:QDesktopServices.openUrl(QUrl(url)))
         self.broker_worker.finished.connect(lambda:self.connect_btn.setEnabled(True)); self.broker_worker.finished.connect(self.broker_thread.quit); self.broker_thread.start()
+
+    def on_session_ready(self, session):
+        self.ctrader_session = session
+        self.log("INFO", "BROKER", "Authenticated cTrader demo session is ready for historical read-only requests.")
+        if hasattr(self, "history_start_btn"):
+            self.history_start_btn.setEnabled(bool(getattr(session, "symbols", {})))
 
     def on_broker_status(self,message):
         self.broker_status.setText(message)
@@ -479,6 +703,8 @@ class MainWindow(QMainWindow):
             self.log("ERROR","BROKER",message)
         elif message.startswith(("Spot subscription queued","Live price subscription")):
             self.engine_status.setText("Account authenticated · initial market snapshots requested")
+            if hasattr(self,"history_start_btn") and self.ctrader_session:
+                self.history_start_btn.setEnabled(bool(self.ctrader_session.symbols))
             self.log("INFO","MARKET DATA",message)
         else:self.log("INFO","BROKER",message)
         self.connection_badge.style().unpolish(self.connection_badge); self.connection_badge.style().polish(self.connection_badge)
