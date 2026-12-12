@@ -1,0 +1,97 @@
+name: Build MT5 Auto Trader for Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (for example 1.5.0)
+        required: true
+        default: "1.5.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $version = $env:GITHUB_REF_NAME.TrimStart('v') }
+          else { $version = "${{ inputs.version }}" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pyinstaller==6.16.0
+
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      - name: Build Windows application
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir --name MT5AutoTrader `
+            --collect-all ctrader_open_api `
+            --collect-all dukascopy_downloader `
+            --collect-all pyarrow `
+            --collect-all tqdm `
+            --collect-all twisted `
+            --collect-all keyring `
+            --collect-all PySide6 `
+            --add-data "updates;updates" `
+            --add-data "assets;assets" `
+            --icon "assets/mt5auto.ico" `
+            --hidden-import keyring.backends.Windows `
+            --hidden-import google.protobuf `
+            --version-file version_info.txt `
+            run.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=${{ steps.meta.outputs.version }}" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+
+      - name: Create update manifest
+        shell: pwsh
+        run: |
+          $installer = "dist/MT5AutoTrader-Setup.exe"
+          if (!(Test-Path $installer)) { throw "Installer not found at $installer" }
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          $manifest = @{
+            version = "${{ steps.meta.outputs.version }}"
+            installer_url = "https://github.com/${{ github.repository }}/releases/latest/download/MT5AutoTrader-Setup.exe"
+            sha256 = $hash
+          } | ConvertTo-Json
+          Set-Content -Path dist/latest.json -Value $manifest -Encoding utf8
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MT5 Auto Trader ${{ steps.meta.outputs.version }}
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            dist/MT5AutoTrader-Setup.exe
+            dist/latest.json
