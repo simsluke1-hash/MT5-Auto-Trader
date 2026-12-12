@@ -11,9 +11,6 @@ from pathlib import Path
 def _candidate_roots() -> list[Path]:
     roots: list[Path] = []
     if getattr(sys, "frozen", False):
-        # PyInstaller onedir places bundled files under _MEIPASS (normally
-        # <install>/_internal). The app packages are deliberately copied as
-        # data there as a filesystem fallback as well as collected as imports.
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             roots.append(Path(meipass).resolve())
@@ -26,7 +23,7 @@ def _candidate_roots() -> list[Path]:
 
 
 def _configure_project_path() -> None:
-    """Put the source root or PyInstaller onedir content root on sys.path."""
+    """Add source/onedir roots; frozen imports are collected into the PYZ archive."""
     roots = _candidate_roots()
     valid: list[str] = []
     seen: set[str] = set()
@@ -39,16 +36,11 @@ def _configure_project_path() -> None:
         if root_text in seen or not root.is_dir():
             continue
         seen.add(root_text)
-        # In a frozen build this root may contain app/ as a bundled data
-        # package; PyInstaller's PYZ importer remains available for modules
-        # collected into the embedded archive.
         if root_text in sys.path:
             sys.path.remove(root_text)
         sys.path.insert(0, root_text)
         valid.append(root_text)
 
-    # In source mode, fail early with a useful explanation if the user has
-    # launched run.py from an incomplete extraction.
     if not getattr(sys, "frozen", False):
         if not any((Path(root) / "app" / "__init__.py").is_file() for root in valid):
             checked = "\n".join(valid) or "<no valid directories>"
@@ -83,19 +75,24 @@ def _write_startup_error(exc: BaseException) -> None:
 
 
 def _verify_packaged_imports() -> int:
-    """Smoke-test key packages in the *frozen executable* during CI builds."""
+    """Smoke-test key packages inside the frozen Windows executable."""
     modules = (
         "app",
         "app.main",
         "app.demo_execution_worker",
+        "app.dukascopy_history",
+        "app.dukascopy_worker",
+        "app.historical_worker",
+        "app.ollama_worker",
         "connectors.ctrader",
         "data.store",
         "engine.demo_execution",
+        "engine.dynamic_risk",
         "ai.ollama_client",
+        "ai.risk_advisor",
     )
     for module_name in modules:
         importlib.import_module(module_name)
-
     marker = os.environ.get("MT5_PACKAGE_VERIFY_FILE")
     if marker:
         marker_path = Path(marker)
@@ -123,7 +120,10 @@ def main() -> int:
             return 2
 
     try:
-        application_main = importlib.import_module("app.main").main
+        # This direct import is intentional: PyInstaller can analyse and bundle
+        # app.main. importlib.import_module("app.main") alone is invisible to
+        # static analysis and previously produced an executable missing app.
+        from app.main import main as application_main
         application_main()
         return 0
     except Exception as exc:

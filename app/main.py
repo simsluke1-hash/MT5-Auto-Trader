@@ -27,7 +27,7 @@ from app.ollama_worker import OllamaWorker
 from app.demo_execution_worker import DemoPreflightWorker, DemoExecutionWorker, DemoMonitorWorker
 
 APP_TITLE = "MT5 Auto Trader"
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 WATCHLIST = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")
 
 DARK_STYLE = r"""

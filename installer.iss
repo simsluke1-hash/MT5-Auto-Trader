@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.2"
+  #define MyAppVersion "1.6.3"
 #endif
 #define MyAppName "MT5 Auto Trader"
 #define MyAppPublisher "MT5 Auto Trader"

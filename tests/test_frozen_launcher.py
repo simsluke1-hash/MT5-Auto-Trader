@@ -38,3 +38,9 @@ def test_source_launcher_accepts_project_root(monkeypatch):
     launcher = _load_launcher(Path(__file__).resolve().parents[1] / "run.py")
     launcher._configure_project_path()
     assert any((Path(p) / "app" / "__init__.py").is_file() for p in sys.path if p)
+
+
+def test_launcher_has_static_application_import_for_pyinstaller():
+    source = (Path(__file__).resolve().parents[1] / "run.py").read_text(encoding="utf-8")
+    assert "from app.main import main as application_main" in source
+    assert "--verify-packages" in source
