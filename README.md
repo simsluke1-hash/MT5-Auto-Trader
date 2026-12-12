@@ -1,18 +1,17 @@
-# MT5 Auto Trader 1.6.1 — Windows Startup Hotfix
+# MT5 Auto Trader 1.6.2 — Frozen package startup fix
 
-This hotfix corrects the PyInstaller onedir launcher failure reported on Windows.
+This release fixes the PyInstaller onedir package-discovery failure seen in 1.6.1.
+
+## What changed
+- The launcher adds PyInstaller's `_MEIPASS`/`_internal` directory to `sys.path` before importing the application.
+- App, AI, connector, data and engine packages are explicitly collected as PyInstaller imports and copied as bundled source-package fallback data.
+- GitHub Actions now runs the frozen Windows executable with `--verify-packages` **before** Inno Setup is allowed to create a release installer. The executable must successfully import `app.main`, the demo execution worker, cTrader connector, data store, execution engine and Ollama client and write a verification marker.
+- Startup exceptions are written to `%LOCALAPPDATA%\\MT5AutoTrader\\logs\\startup_error.log` where possible.
 
 ## Build
-1. Upload the archive contents to the repository root, preserving `.github`.
-2. Commit to `main`.
-3. Run **Actions → Build MT5 Auto Trader → Run workflow**.
-4. Enter version `1.6.1`.
-5. Download `MT5AutoTrader-Setup.exe` from the generated GitHub Release.
+Upload the complete project contents to the repository root, including `.github/workflows/windows-release.yml`, then run GitHub Actions with version `1.6.2`.
 
-The Windows workflow runs tests, imports the application modules, builds the PyInstaller onedir app and creates the Inno Setup installer.
-
-## Why this fixes the startup error
-PyInstaller stores bundled Python packages in its embedded import archive. They are not necessarily present as physical `app/__init__.py` files under the `_internal` directory. The old launcher incorrectly required that physical file. In a frozen build, 1.6.1 now trusts PyInstaller's configured importer and imports `app.main` normally.
+The workflow must complete the frozen executable package-verification step before it publishes an installer. Do not publish or install a build if that step fails.
 
 ## Trading scope
-This remains DEMO-only. It does not add or unlock live-money trading. Keep testing on the £1,000 cTrader demo account. Actual order fills, broker-side stop/target protection and emergency handling still require validation on that account.
+This remains a DEMO-only experimental execution build. It does not enable live-account trading. A successful package test proves startup imports only; it does not prove order execution, stop-loss protection, or profitability. Keep automated trading on the cTrader demo account until those behaviours are independently verified.

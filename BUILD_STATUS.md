@@ -1,18 +1,20 @@
-# MT5 Auto Trader 1.6.1 — Windows Startup Hotfix
+# MT5 Auto Trader 1.6.2 — Frozen package startup fix
+
+## Root cause found in the published 1.6.1 tag
+The published workflow did not contain the package-collection options or a test of the frozen executable. The 1.6.1 `run.py` skipped source-path configuration when frozen and then attempted `import app.main`; the bundle did not expose the `app` package to its runtime import path. The GitHub tag's workflow was therefore still able to build and publish an installer without proving the packaged executable could import `app`.
 
 ## Fix
-- PyInstaller frozen builds no longer require a physical `app/__init__.py` directory.
-- Source-mode launch still locates the project root before importing `app.main`.
-- PyInstaller is instructed to collect submodules from app, ai, connectors, data and engine.
-- Version metadata is 1.6.1 throughout the application, installer and workflow defaults.
+- Add PyInstaller `_MEIPASS` and onedir roots to `sys.path`.
+- Bundle local application packages (`app`, `ai`, `connectors`, `data`, `engine`) both as collected modules and source fallback data.
+- Add a frozen `--verify-packages` mode.
+- Require GitHub Actions to execute the actual frozen EXE and verify its marker before creating/publishing the installer.
+- Write startup tracebacks to the user's local application log directory.
 
-## Verification
-- Frozen-launcher regression test added.
-- Python syntax compilation and focused regression test are run in this environment.
-- Full Qt GUI / Windows PyInstaller installer must still be verified by GitHub Actions on Windows.
-- No claim is made that this hotfix has been tested against a live broker session.
+## Verification status
+- Source syntax compilation: run locally before packaging.
+- Frozen package-import smoke test: must pass on the Windows GitHub runner; not runnable in this Linux container as a Windows PyInstaller EXE.
+- Installer publication is blocked if frozen package verification fails.
+- This is not evidence that demo orders, protective stops or emergency handling have passed broker integration tests.
 
 ## Trading scope
-- This remains the experimental cTrader DEMO-only execution build. It is not a live-money build.
-- Demo orders must pass preflight, use trading OAuth scope and confirm the intended DEMO account.
-- Real-money execution is not included.
+DEMO-only. Live-account execution remains refused.

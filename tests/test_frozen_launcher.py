@@ -1,31 +1,40 @@
-"""Regression tests for the PyInstaller frozen launcher."""
+"""Regression tests for source and PyInstaller frozen launcher discovery."""
 from __future__ import annotations
 
 import importlib.util
 import sys
-import types
 from pathlib import Path
 
 
-def test_frozen_launcher_does_not_require_physical_app_package(tmp_path, monkeypatch):
-    """A frozen bundle imports packages from PyInstaller's archive, not disk folders."""
-    fake_app = types.ModuleType("app")
-    fake_app.__path__ = []
-    fake_main = types.ModuleType("app.main")
-    fake_main.main = lambda: None
-
-    monkeypatch.setitem(sys.modules, "app", fake_app)
-    monkeypatch.setitem(sys.modules, "app.main", fake_main)
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
-
-    # Deliberately do not create tmp_path/app/__init__.py. The frozen launcher
-    # must trust PyInstaller's import system rather than inspect package files.
-    launcher_path = Path(__file__).resolve().parents[1] / "run.py"
-    spec = importlib.util.spec_from_file_location("mt5_frozen_launcher_test", launcher_path)
+def _load_launcher(path: Path):
+    spec = importlib.util.spec_from_file_location("mt5_launcher_regression", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
 
-    assert callable(module.main)
-    assert module.main is fake_main.main
+
+def test_frozen_launcher_adds_meipass_and_imports_physical_package(tmp_path, monkeypatch):
+    """The onedir _internal folder is added so data-packaged Python sources import."""
+    package = tmp_path / "app"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "main.py").write_text("def main(): return 'ok'\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.delitem(sys.modules, "app", raising=False)
+    monkeypatch.delitem(sys.modules, "app.main", raising=False)
+
+    launcher = _load_launcher(Path(__file__).resolve().parents[1] / "run.py")
+    launcher._configure_project_path()
+    assert str(tmp_path) in sys.path
+    assert launcher.importlib.import_module("app.main").main() == "ok"
+
+
+def test_source_launcher_accepts_project_root(monkeypatch):
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    launcher = _load_launcher(Path(__file__).resolve().parents[1] / "run.py")
+    launcher._configure_project_path()
+    assert any((Path(p) / "app" / "__init__.py").is_file() for p in sys.path if p)
