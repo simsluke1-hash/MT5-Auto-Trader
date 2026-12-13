@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (for example 1.5.0)
+        description: Release version
         required: true
-        default: "1.5.0"
+        default: "1.6.4"
   push:
     tags:
       - "v*"
@@ -17,6 +17,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
+
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -25,10 +26,14 @@ jobs:
         id: meta
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq "tag") { $version = $env:GITHUB_REF_NAME.TrimStart('v') }
-          else { $version = "${{ inputs.version }}" }
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $version = "${{ inputs.version }}"
+          }
+
+          "version=$version" | Out-File $env:GITHUB_OUTPUT -Append
+          "tag=v$version" | Out-File $env:GITHUB_OUTPUT -Append
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -38,8 +43,11 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pyinstaller==6.16.0
+          python -m pip install -r requirements.txt
+          python -m pip install pytest pyinstaller==6.16.0
+
+      - name: Compile Python source
+        run: python -m compileall -q app ai connectors data engine run.py
 
       - name: Run tests
         run: python -m pytest tests -q
@@ -48,6 +56,11 @@ jobs:
         shell: pwsh
         run: |
           pyinstaller --noconfirm --clean --windowed --onedir --name MT5AutoTrader `
+            --collect-all app `
+            --collect-all ai `
+            --collect-all connectors `
+            --collect-all data `
+            --collect-all engine `
             --collect-all ctrader_open_api `
             --collect-all dukascopy_downloader `
             --collect-all pyarrow `
@@ -63,6 +76,38 @@ jobs:
             --version-file version_info.txt `
             run.py
 
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller build failed"
+          }
+
+      - name: Verify frozen executable imports
+        shell: pwsh
+        run: |
+          $exe = "dist/MT5AutoTrader/MT5AutoTrader.exe"
+          $marker = "$PWD\dist\package-verification.txt"
+
+          if (!(Test-Path $exe)) {
+            throw "Packaged executable does not exist"
+          }
+
+          $env:MT5_PACKAGE_VERIFY_FILE = $marker
+
+          & $exe --verify-packages
+
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path "$marker.error") {
+              Get-Content "$marker.error"
+            }
+            throw "Frozen executable package verification failed"
+          }
+
+          if (!(Test-Path $marker)) {
+            throw "Package verification marker was not created"
+          }
+
+          Write-Host "SUCCESS: All application packages imported."
+          Get-Content $marker
+
       - name: Install Inno Setup
         run: choco install innosetup --yes --no-progress
 
@@ -70,19 +115,28 @@ jobs:
         shell: pwsh
         run: |
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=${{ steps.meta.outputs.version }}" installer.iss
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup failed"
+          }
 
       - name: Create update manifest
         shell: pwsh
         run: |
           $installer = "dist/MT5AutoTrader-Setup.exe"
-          if (!(Test-Path $installer)) { throw "Installer not found at $installer" }
+
+          if (!(Test-Path $installer)) {
+            throw "Installer not found"
+          }
+
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+
           $manifest = @{
             version = "${{ steps.meta.outputs.version }}"
             installer_url = "https://github.com/${{ github.repository }}/releases/latest/download/MT5AutoTrader-Setup.exe"
             sha256 = $hash
           } | ConvertTo-Json
+
           Set-Content -Path dist/latest.json -Value $manifest -Encoding utf8
 
       - name: Publish GitHub release
